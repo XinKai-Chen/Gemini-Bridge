@@ -13,19 +13,83 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from gemini_bridge.command_policy import windows_prefix
+from gemini_bridge.files import allow_new_unc, build_path_guard
 from gemini_bridge.install_host import HOST, WINDOWS_BROWSERS, install_windows
-from gemini_bridge.platform_files import validate_windows_path
+from gemini_bridge.platform_files import (
+    git_safe_directory_args,
+    unc_anchor,
+    validate_windows_path,
+)
+from gemini_bridge.settings import is_drive_root
+from gemini_bridge.workspace_admin import workspace_name
 
 
 class WindowsPolicies(unittest.TestCase):
     def test_paths(self):
-        for path in (r"C:\项目\a.txt", r"D:\space here\readme.md", r"E:\界面", r"图片\图.png"):
+        for path in (
+            r"C:\项目\a.txt",
+            r"D:\space here\readme.md",
+            r"E:\界面",
+            r"图片\图.png",
+            r"\\192.168.1.10\share",
+            r"\\192.168.1.10\share\repo\src\a.c",
+            r"\\nas\code\readme.md",
+        ):
             validate_windows_path(path)
-        for path in (r"C:relative", r"\rooted", r"\\server\share", r"\\?\D:\file",
-                     r"D:\a:stream", r"dir\NUL.txt", "com¹.png", "LPT9", "conout$",
-                     r"demo\..\outside", "trailing.", "bad "):
+        for path in (
+            r"C:relative",
+            r"\rooted",
+            r"\\?\D:\file",
+            r"\\.\pipe\demo",
+            r"\\?\UNC\server\share\a.txt",
+            r"\\server\IPC$\a",
+            r"\\server\ADMIN$\a",
+            r"\\server\C$\Windows",
+            r"\\server",
+            r"D:\a:stream",
+            r"dir\NUL.txt",
+            "com¹.png",
+            "LPT9",
+            "conout$",
+            r"demo\..\outside",
+            "trailing.",
+            "bad ",
+        ):
             with self.subTest(path=path), self.assertRaises(PermissionError):
                 validate_windows_path(path)
+        with self.assertRaises(PermissionError):
+            validate_windows_path(r"\\server\share", allow_unc=False)
+
+    def test_unc_and_network_helpers(self):
+        self.assertEqual(unc_anchor(r"\\192.168.1.10\share\sub"), "\\\\192.168.1.10\\share\\")
+        self.assertEqual(unc_anchor(r"//nas/code/sub"), "\\\\nas\\code\\")
+        self.assertIsNone(unc_anchor(r"\\?\D:\file"))
+        self.assertIsNone(unc_anchor(r"\\server\IPC$"))
+        self.assertIsNone(unc_anchor(r"C:\local"))
+        if os.name == "nt":
+            self.assertEqual(workspace_name(Path(r"\\192.168.1.10\samba_code")), "samba_code")
+            self.assertFalse(is_drive_root(r"\\192.168.1.10\samba_code"))
+            self.assertEqual(
+                git_safe_directory_args(Path(r"\\192.168.1.10\samba_code\repo")),
+                [
+                    "-c", "safe.directory=%(prefix)///192.168.1.10/samba_code/repo",
+                    "-c", "safe.directory=//192.168.1.10/samba_code/repo",
+                ],
+            )
+            with tempfile.TemporaryDirectory() as base:
+                guard, _ = build_path_guard(
+                    None, Path(base), allowed_unc_anchors=lambda: {"\\\\allowed\\share\\"},
+                )
+                with self.assertRaisesRegex(PermissionError, "outside registered workspaces"):
+                    guard(r"\\evil.invalid\share\secret.txt")
+                token = allow_new_unc.set(True)
+                try:
+                    # Only verifying the pre-resolve anchor gate is bypassed during owner registration.
+                    with patch.object(Path, "resolve", return_value=Path(r"\\192.168.1.10\share\demo")), \
+                         patch("gemini_bridge.files.check_reparse"):
+                        self.assertEqual(guard(r"\\192.168.1.10\share\demo"), Path(r"\\192.168.1.10\share\demo"))
+                finally:
+                    allow_new_unc.reset(token)
 
     def test_powershell_prefix(self):
         self.assertEqual(windows_prefix(r'npm run test "D:\测试 项目"'), "npm")

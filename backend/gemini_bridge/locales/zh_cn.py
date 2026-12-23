@@ -62,6 +62,7 @@ MESSAGES = {
     "approval.impact.power_status": "查看本连接的电源请求和整机可用状态。",
     "approval.impact.read_file": "读取文件。",
     "approval.impact.read_image": "读取图片。",
+    "approval.impact.read_video": "读取视频。",
     "approval.impact.read_lines": "读取文件中的指定行。",
     "approval.impact.read_project_files": "读取项目文件。",
     "approval.impact.run_command": "在 {cwd} 中运行本机命令。",

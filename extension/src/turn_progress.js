@@ -29,6 +29,7 @@ export const READ_ONLY_TOOL_ACTIONS = new Set([
   "file_access_scope",
   "git_read",
   "read_image",
+  "read_video",
 ]);
 
 const EDIT_TOOL_ACTIONS = new Set([

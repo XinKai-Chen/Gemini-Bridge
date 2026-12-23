@@ -161,6 +161,14 @@ class Store(NoteRouting):
             "project TEXT, stage TEXT NOT NULL, summary TEXT NOT NULL, step TEXT, plan_json TEXT, "
             "need_attention INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL)",
             "CREATE INDEX IF NOT EXISTS progress_updates_recent ON progress_updates(instance,created_at DESC)",
+            "CREATE TABLE IF NOT EXISTS media_attachments("
+            "id TEXT PRIMARY KEY, instance TEXT NOT NULL, cid TEXT NOT NULL, chat_path TEXT NOT NULL, "
+            "session_token TEXT, project TEXT NOT NULL, kind TEXT NOT NULL, path TEXT NOT NULL, "
+            "filename TEXT NOT NULL, mime_type TEXT NOT NULL, size_bytes INTEGER NOT NULL, "
+            "token TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', "
+            "created_at REAL NOT NULL, expires_at REAL NOT NULL)",
+            "CREATE INDEX IF NOT EXISTS media_attachments_chat "
+            "ON media_attachments(instance,chat_path,status,created_at)",
         )
         with self.tx() as db:
             for stmt in ddl:
@@ -264,6 +272,10 @@ class Store(NoteRouting):
         )
         db.execute(
             "UPDATE progress_updates SET cid=? WHERE instance=? AND session_token=?",
+            (new_cid, instance, token),
+        )
+        db.execute(
+            "UPDATE media_attachments SET cid=? WHERE instance=? AND session_token=?",
             (new_cid, instance, token),
         )
 
@@ -1324,6 +1336,170 @@ class Store(NoteRouting):
                 (self.note_instance, max(1, min(int(limit), 50))),
             ).fetchall()
             return [self._progress_item(db, r) for r in rows]
+
+    @staticmethod
+    def _media_public_item(row):
+        return {
+            "id": row["id"],
+            "kind": row["kind"],
+            "filename": row["filename"],
+            "mimeType": row["mime_type"],
+            "sizeBytes": int(row["size_bytes"]),
+            "projectId": row["project"],
+            "chatPath": row["chat_path"],
+            "status": row["status"],
+            "createdAt": stamp(row["created_at"]),
+            "expiresAt": stamp(row["expires_at"]),
+        }
+
+    def stage_media(
+        self,
+        instance,
+        cid,
+        chat_path,
+        *,
+        project,
+        kind,
+        path,
+        filename,
+        mime_type,
+        size_bytes,
+        session_token=None,
+        ttl_seconds=900,
+    ):
+        if kind not in ("image", "video"):
+            raise Problem("invalid_request", "Unsupported media kind.")
+        if not isinstance(chat_path, str) or not chat_path.startswith("/"):
+            raise Problem("invalid_request", self._text("session.invalid_path"))
+        now = time.time()
+        expires = now + max(60, min(int(ttl_seconds), 3600))
+        media_id = "med_" + secrets.token_hex(12)
+        token = secrets.token_urlsafe(32)
+        with self.tx() as db:
+            db.execute(
+                "DELETE FROM media_attachments WHERE expires_at<=? OR (status<>'pending' AND created_at<=?)",
+                (now, now - 3600),
+            )
+            row = db.execute(
+                """INSERT INTO media_attachments(
+                    id,instance,cid,chat_path,session_token,project,kind,path,filename,
+                    mime_type,size_bytes,token,status,created_at,expires_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?) RETURNING *""",
+                (
+                    media_id,
+                    instance,
+                    cid,
+                    chat_path,
+                    session_token,
+                    project,
+                    kind,
+                    str(path),
+                    str(filename)[:240],
+                    str(mime_type)[:120],
+                    int(size_bytes),
+                    token,
+                    now,
+                    expires,
+                ),
+            ).fetchone()
+            db.execute(
+                """DELETE FROM media_attachments WHERE instance=? AND status='pending' AND id NOT IN (
+                    SELECT id FROM media_attachments WHERE instance=? AND status='pending'
+                    ORDER BY created_at DESC LIMIT 32
+                )""",
+                (instance, instance),
+            )
+            return self._media_public_item(row)
+
+    def list_media_attachments(self, instance, *, chat_path=None, limit=12):
+        if not instance:
+            return []
+        now = time.time()
+        cap = max(1, min(int(limit), 32))
+        with self.read_tx() as db:
+            if isinstance(chat_path, str) and chat_path.startswith("/"):
+                rows = db.execute(
+                    """SELECT * FROM media_attachments
+                    WHERE instance=? AND chat_path=? AND status='pending' AND expires_at>?
+                    ORDER BY created_at ASC LIMIT ?""",
+                    (instance, chat_path, now, cap),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    """SELECT * FROM media_attachments
+                    WHERE instance=? AND status='pending' AND expires_at>?
+                    ORDER BY created_at ASC LIMIT ?""",
+                    (instance, now, cap),
+                ).fetchall()
+            return [self._media_public_item(r) for r in rows]
+
+    def prepare_media(self, instance, media_id, *, chat_path=None):
+        if not isinstance(media_id, str) or not re.fullmatch(r"med_[0-9a-f]{24}", media_id):
+            raise Problem("invalid_request", "Invalid media attachment ID.")
+        now = time.time()
+        with self.read_tx() as db:
+            row = db.execute(
+                "SELECT * FROM media_attachments WHERE id=? AND instance=? AND status='pending' AND expires_at>?",
+                (media_id, instance, now),
+            ).fetchone()
+        if not row:
+            raise Problem("not_found", "Media attachment not found or expired.")
+        if chat_path is not None and row["chat_path"] != chat_path:
+            raise Problem("not_found", "Media attachment does not belong to this chat.")
+        return {
+            **self._media_public_item(row),
+            "token": row["token"],
+        }
+
+    def resolve_media_download(self, instance, media_id, token):
+        if (not isinstance(media_id, str) or not re.fullmatch(r"med_[0-9a-f]{24}", media_id)
+                or not isinstance(token, str) or not token):
+            return None
+        now = time.time()
+        with self.read_tx() as db:
+            row = db.execute(
+                "SELECT * FROM media_attachments WHERE id=? AND instance=? AND status='pending' AND expires_at>?",
+                (media_id, instance, now),
+            ).fetchone()
+        if not row or not secrets.compare_digest(row["token"], token):
+            return None
+        return {
+            "id": row["id"],
+            "path": row["path"],
+            "filename": row["filename"],
+            "mime_type": row["mime_type"],
+            "size_bytes": int(row["size_bytes"]),
+            "project": row["project"],
+            "kind": row["kind"],
+        }
+
+    def ack_media(self, instance, media_id, status, *, chat_path=None):
+        if not isinstance(media_id, str) or not re.fullmatch(r"med_[0-9a-f]{24}", media_id):
+            raise Problem("invalid_request", "Invalid media attachment ID.")
+        if status not in ("attached", "dismissed"):
+            raise Problem("invalid_request", "Invalid media status.")
+        with self.tx() as db:
+            if chat_path is not None:
+                cur = db.execute(
+                    "UPDATE media_attachments SET status=? WHERE id=? AND instance=? AND chat_path=?",
+                    (status, media_id, instance, chat_path),
+                )
+            else:
+                cur = db.execute(
+                    "UPDATE media_attachments SET status=? WHERE id=? AND instance=?",
+                    (status, media_id, instance),
+                )
+            if cur.rowcount == 0:
+                raise Problem("not_found", "Media attachment not found.")
+        return {"id": media_id, "status": status}
+
+    def purge_expired_media(self):
+        now = time.time()
+        with self.tx() as db:
+            db.execute(
+                "DELETE FROM media_attachments WHERE expires_at<=? OR (status<>'pending' AND created_at<=?)",
+                (now, now - 3600),
+            )
 
     def activity(self, cursor):
         bound = self.cursor_bound(cursor, directory=self.directory)

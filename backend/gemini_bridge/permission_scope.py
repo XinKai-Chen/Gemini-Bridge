@@ -31,6 +31,7 @@ FILES = {
     "list_directory": "read",
     "read_file": "read",
     "read_image": "read",
+    "read_video": "read",
     "write_file": "write",
     "create_directory": "write",
     "create_upload_url": "write",

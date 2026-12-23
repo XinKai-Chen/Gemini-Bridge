@@ -10,8 +10,10 @@ import secrets
 import socket
 import subprocess
 
+from .files import allow_new_unc
 from .i18n import t
 from .path_reveal import RevealError, resolve_target
+from .platform_files import unc_anchor
 from .settings import drive_roots_allowed, drive_roots_override, is_drive_root
 
 LIMIT = 8192
@@ -46,8 +48,21 @@ def workspace_root(value, guard, protected, *, directory=None):
 
 
 def workspace_name(root):
-    if is_drive_root(root):
-        return "drive-" + root.drive[0].upper() if root.drive else "root"
+    anchor = unc_anchor(root)
+    if anchor is not None and Path(root) == Path(anchor):
+        parts = [p for p in anchor.strip("\\").split("\\") if p]
+        if len(parts) >= 2:
+            share_id = re.sub(r"[^a-zA-Z0-9_-]+", "-", parts[1]).strip("-")
+            if share_id:
+                return share_id
+            combined = re.sub(r"[^a-zA-Z0-9_-]+", "-", f"smb-{parts[0]}-{parts[1]}").strip("-")
+            if combined:
+                return combined
+    if is_drive_root(root) or (Path(root).is_absolute() and Path(root) == Path(Path(root).anchor)):
+        drive = Path(root).drive
+        if drive and drive[0].isalpha():
+            return "drive-" + drive[0].upper()
+        return "root"
     return re.sub(r"[^a-zA-Z0-9_-]+", "-", root.name).strip("-")
 
 
@@ -249,10 +264,14 @@ class WorkspaceAdmin:
             raise WorkspaceError("invalid_request", t("workspace.default_boolean", directory=self.directory))
         if not isinstance(name, str) or (name and not NAME.fullmatch(name)):
             raise WorkspaceError("invalid_name", t("workspace.id_format", directory=self.directory))
-        root = workspace_root(path, self.projects.guard, self.projects.protected, directory=self.directory)
         current = self.projects.config
         entries = dict(current["projects"])
-        existing = registered_workspace(root, entries, self.projects.guard, directory=self.directory)
+        token = allow_new_unc.set(True)
+        try:
+            root = workspace_root(path, self.projects.guard, self.projects.protected, directory=self.directory)
+            existing = registered_workspace(root, entries, self.projects.guard, directory=self.directory)
+        finally:
+            allow_new_unc.reset(token)
         if existing:
             name = existing
         else:

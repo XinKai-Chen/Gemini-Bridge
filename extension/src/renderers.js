@@ -175,6 +175,7 @@ const CORE_ACTION_LABELS = {
   list_directory: "浏览目录",
   read_file: "读取文件",
   read_image: "查看项目图片",
+  read_video: "查看项目视频",
   read_lines: "按行读取代码",
   read_project_files: "批量读取项目文件",
   search_files: "搜索文件与代码",

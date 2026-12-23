@@ -10,6 +10,7 @@ import sys
 import uuid
 
 from .i18n import t
+from .platform_files import unc_anchor
 from .settings import drive_roots_allowed, is_drive_root
 
 
@@ -20,8 +21,10 @@ class RevealError(ValueError):
 
 
 def resolve_target(value, project_id, projects, *, account_access=False, directory=None):
+    is_win_unc = os.name == "nt" and isinstance(value, str) and unc_anchor(value) is not None
     if (not isinstance(value, str) or not value.strip() or len(value) > 4096
-            or any(ord(char) < 32 for char in value) or value.startswith(("//", "\\"))):
+            or any(ord(char) < 32 for char in value)
+            or (value.startswith(("//", "\\")) and not is_win_unc)):
         raise RevealError("invalid_path", t("reveal.invalid_path", directory=directory))
     if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", value):
         if os.name != "nt" or not re.match(r"^[A-Za-z]:[\\/]", value):

@@ -46,7 +46,13 @@ LOCAL_SETTINGS_FILE = "local_settings.json"
 
 def is_drive_root(value) -> bool:
     path = Path(value)
-    return path.is_absolute() and path == Path(path.anchor)
+    if not (path.is_absolute() and path == Path(path.anchor)):
+        return False
+    if os.name == "nt":
+        from .platform_files import is_network_path
+        if is_network_path(path):
+            return False
+    return True
 
 
 def drive_roots_override() -> bool | None:

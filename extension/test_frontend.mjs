@@ -252,10 +252,25 @@ class MockElement {
       if (s === "button") return this.tagName === "BUTTON";
       const attrs = s.match(/\[[^\]]+\]/g);
       if (attrs?.length > 1 && attrs.join("") === s) return attrs.every((attr) => this.matches(attr));
-      const attrEq = s.match(/^\[([a-z0-9_-]+)(\*?=)"([^"]+)"\]$/i);
+      const tagClass = s.match(/^([a-z0-9_-]+)\.([a-z0-9_-]+)$/i);
+      if (tagClass) {
+        return this.tagName.toLowerCase() === tagClass[1].toLowerCase() &&
+          this.className.split(/\s+/).includes(tagClass[2]);
+      }
+      const attrEq = s.match(/^([a-z0-9_-]+)?\[([a-z0-9_-]+)(\*?=)"([^"]+)"(?:\s+i)?\]$/i);
       if (attrEq) {
-        const value = this.getAttribute(attrEq[1]);
-        return attrEq[2] === "*=" ? Boolean(value?.includes(attrEq[3])) : value === attrEq[3];
+        if (attrEq[1] && this.tagName.toLowerCase() !== attrEq[1].toLowerCase()) return false;
+        const value = this.getAttribute(attrEq[2]);
+        const caseInsensitive = /\s+i\]$/i.test(s);
+        if (attrEq[3] === "*=") {
+          if (value === null) return false;
+          return caseInsensitive
+            ? value.toLowerCase().includes(attrEq[4].toLowerCase())
+            : value.includes(attrEq[4]);
+        }
+        return caseInsensitive && value !== null
+          ? value.toLowerCase() === attrEq[4].toLowerCase()
+          : value === attrEq[4];
       }
       const attrOnly = s.match(/^([a-z0-9_-]+)?\[([a-z0-9_-]+)\]$/i);
       if (attrOnly) return (!attrOnly[1] || this.matches(attrOnly[1])) && this.hasAttribute(attrOnly[2]);
@@ -6786,6 +6801,139 @@ function makeDoc(...cards) {
     [{ turnIndex: 0, queryHash: "bbbb2222", turnKey: "0:bbbb2222", isBusy: true }]
   );
   assert.equal(mismatched.size, 0, "提问指纹不同的新槽位不得被旧存档按 turnIndex 硬贴占用");
+}
+
+// 27. 原生图片/视频附件注入与灵动岛附入卡片（read_image / read_video）
+{
+  const { injectFilesIntoGeminiComposer, formatMediaSize } = await import("./src/bridge_overlay.js");
+  assert.equal(formatAction("read_video"), "查看项目视频");
+  assert.equal(formatMediaSize(512), "512 B");
+  assert.equal(formatMediaSize(2048), "2.0 KB");
+  assert.equal(formatMediaSize(5 * 1024 * 1024), "5.00 MB");
+
+  const doc = makeDoc();
+  class FileListDataTransfer {
+    constructor() {
+      this._files = [];
+      this.items = { add: (f) => this._files.push(f) };
+    }
+    get files() {
+      return this._files;
+    }
+  }
+  doc.defaultView = { DataTransfer: FileListDataTransfer };
+
+  const pill = new MockElement("input-area-v2", {});
+  pill._rect = { left: 100, top: 680, width: 600, height: 64, right: 700, bottom: 744 };
+  const editor = new MockElement("div", { contenteditable: "true", role: "textbox" });
+  editor._rect = { left: 120, top: 690, width: 520, height: 32, right: 640, bottom: 722 };
+  const imgInput = new MockElement("input", { type: "file", accept: "image/*" });
+  let inputChanged = 0;
+  imgInput.addEventListener("change", () => {
+    inputChanged += 1;
+  });
+  let droppedFiles = [];
+  pill.addEventListener("drop", (ev) => {
+    ev.preventDefault?.();
+    droppedFiles = ev.dataTransfer?.files || [];
+  });
+  const sendBtn = new MockElement("button", { class: "send-button", "aria-label": "发送" });
+  sendBtn._rect = { left: 640, top: 690, width: 36, height: 36, right: 676, bottom: 726 };
+  let sendClicks = 0;
+  sendBtn.addEventListener("click", () => {
+    sendClicks += 1;
+  });
+  pill.append(editor, imgInput, sendBtn);
+  doc.body.append(pill);
+
+  const imgFile = { name: "shot.png", type: "image/png", size: 1024 };
+  const imgRes = injectFilesIntoGeminiComposer({ doc, pillEl: pill, files: [imgFile] });
+  assert.equal(imgRes.ok, true);
+  assert.equal(imgRes.method, "file_input");
+  assert.equal(inputChanged, 1);
+  assert.equal(imgInput.files.length, 1);
+
+  const vidFile = { name: "demo.mp4", type: "video/mp4", size: 2048000 };
+  const vidRes = injectFilesIntoGeminiComposer({ doc, pillEl: pill, files: [vidFile] });
+  assert.equal(vidRes.ok, true);
+  assert.equal(vidRes.method, "drop", "accept=image/* 的 input 不应接收 mp4，应自动回退到 drop");
+  assert.equal(droppedFiles.length, 1);
+  assert.equal(droppedFiles[0].name, "demo.mp4");
+
+  const prevLoc = globalThis.location;
+  const prevDT = globalThis.DataTransfer;
+  globalThis.location = { pathname: "/app/media-chat" };
+  globalThis.DataTransfer = FileListDataTransfer;
+  let staged = [
+    {
+      id: "med_0123456789abcdef01234567",
+      kind: "video",
+      filename: "demo.mp4",
+      mimeType: "video/mp4",
+      sizeBytes: 2048000,
+      chatPath: "/app/media-chat",
+      status: "pending",
+    },
+  ];
+  const acked = [];
+  let fetchedId = null;
+  const removeMedia = new MockElement("button", { "aria-label": "移除附件" });
+  const uploadSpinner = new MockElement("mat-progress-spinner", { role: "progressbar" });
+  uploadSpinner._rect = { width: 18, height: 18 };
+  pill.addEventListener("drop", () => pill.append(removeMedia, uploadSpinner));
+  const mediaOverlay = mountGeminiBridgeOverlay({
+    transport: {
+      mode: "extension",
+      autoAttachMedia: true,
+      getDashboard: async () => ({
+        service: { state: "ready", origin: "https://demo.trycloudflare.com", port: 47645 },
+        enforcement: "active",
+        capabilities: { mediaAttach: true },
+        projects: [{ id: "demo", path: "E:\\demo", tasks: [], isDefault: true }],
+        connections: [{ id: "c1", label: "Gemini" }],
+        policies: [],
+        pendingCount: 0,
+        activeCalls: [],
+        ownerNotes: [],
+        progressUpdates: [],
+        mediaAttachments: staged,
+        chatSessions: [],
+      }),
+      listApprovals: async () => ({ items: [] }),
+      listActivity: async () => ({ items: [], nextCursor: null }),
+      fetchMediaFile: async (id) => {
+        fetchedId = id;
+        return vidFile;
+      },
+      ackMedia: async (id, status, chatPath) => {
+        acked.push({ id, status, chatPath });
+        staged = [];
+        return { id, status };
+      },
+    },
+    theme: "dark",
+    shadowMode: "open",
+  });
+  try {
+    await new Promise((r) => setTimeout(r, 40));
+    const topShadow = doc.querySelector('[data-gemini-bridge-host="top"]')._shadow;
+    const card = topShadow.querySelector('[data-card="media-attach"]');
+    assert.ok(card, "待附入媒体应在灵动岛上方渲染媒体附入卡片");
+    await new Promise((r) => setTimeout(r, 500));
+    assert.equal(fetchedId, "med_0123456789abcdef01234567");
+    assert.equal(acked.length, 0, "上传中不应确认附件");
+    assert.equal(sendClicks, 0, "即使发送按钮可用，上传中也不应自动发送");
+    uploadSpinner.remove();
+    await new Promise((r) => setTimeout(r, 650));
+    assert.equal(acked.length, 1);
+    assert.equal(acked[0].status, "attached");
+    assert.equal(sendClicks, 1, "上传完成后应自动触发 Gemini 发送按钮");
+    assert.equal(topShadow.querySelector('[data-card="media-attach"]'), null, "附入确认后媒体卡片应消失");
+  } finally {
+    mediaOverlay.destroy();
+    globalThis.location = prevLoc;
+    globalThis.DataTransfer = prevDT;
+  }
 }
 
 await import("./test_notifications.mjs");

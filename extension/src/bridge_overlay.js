@@ -3028,6 +3028,85 @@ button:disabled { cursor: not-allowed; opacity: 0.42; }
   gap: 8px;
 }
 
+.gb-media-card {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: var(--bg-surface);
+  border: 1px solid color-mix(in srgb, var(--cobalt) 35%, var(--border));
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
+}
+
+.gb-media-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.gb-media-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.gb-media-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.gb-media-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--bg-deep);
+  border: 1px solid var(--border);
+}
+
+.gb-media-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+  word-break: break-all;
+}
+
+.gb-media-sub {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.gb-media-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.gb-media-auto {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  cursor: pointer;
+  user-select: none;
+}
+
+.gb-media-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
 /* ========================================================
  * 5. 中途插话（owner_notes）抽屉样式
  * ======================================================== */
@@ -4721,6 +4800,192 @@ function restoreEditorDraftText(editor, doc, draftText, { afterChip = false } = 
   moveCaretToEnd(editor, doc);
 }
 
+export function formatMediaSize(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return "0 B";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function inputAcceptsFile(inputEl, file) {
+  const accept = String(inputEl?.getAttribute?.("accept") || "").trim().toLowerCase();
+  if (!accept || accept === "*" || accept === "*/*") return true;
+  const mime = String(file?.type || "").toLowerCase();
+  const name = String(file?.name || "").toLowerCase();
+  const tokens = accept.split(",").map((s) => s.trim()).filter(Boolean);
+  for (const token of tokens) {
+    if (token === "*/*") return true;
+    if (token.startsWith(".") && name.endsWith(token)) return true;
+    if (token.endsWith("/*") && mime.startsWith(token.slice(0, -1))) return true;
+    if (mime && token === mime) return true;
+  }
+  return false;
+}
+
+export function findComposerSendButton(doc, pillEl = null) {
+  if (!doc) return null;
+  const editor = findComposerEditor(doc, pillEl);
+  const scopes = [];
+  const form = editor?.closest?.("form");
+  if (form) scopes.push(form);
+  if (pillEl) scopes.push(pillEl);
+  const area = editor?.closest?.("input-area-v2, .input-area-container, .text-input-field");
+  if (area && !scopes.includes(area)) scopes.push(area);
+  scopes.push(doc);
+
+  const selectors = [
+    'button.send-button',
+    'button[data-test-id="send-button"]',
+    'button[aria-label*="Send" i]',
+    'button[aria-label*="Submit" i]',
+    'button[aria-label*="发送"]',
+    'button[aria-label*="提交"]',
+    'button[mattooltip*="Send" i]',
+    'button[mattooltip*="发送"]',
+  ];
+  for (const scope of scopes) {
+    if (typeof scope?.querySelectorAll !== "function") continue;
+    for (const sel of selectors) {
+      for (const btn of scope.querySelectorAll(sel)) {
+        if (btn.closest?.("[data-gemini-bridge-host]")) continue;
+        if (btn.disabled || btn.getAttribute?.("aria-disabled") === "true") continue;
+        const rect = btn.getBoundingClientRect?.();
+        if (rect && rect.width === 0 && rect.height === 0) continue;
+        return btn;
+      }
+    }
+  }
+  return null;
+}
+
+function composerMediaState(doc, pillEl) {
+  const editor = findComposerEditor(doc, pillEl);
+  const scope = editor?.closest?.("input-container") ||
+    editor?.closest?.("input-area-v2, .input-area-container, form") || pillEl;
+  const remove = [...(scope?.querySelectorAll?.("button[aria-label]") ?? [])]
+    .filter((button) => /^(?:移除附件|删除附件|remove attachment|remove file)$/i.test(button.getAttribute("aria-label") || ""));
+  const uploading = [...(scope?.querySelectorAll?.(
+    'mat-spinner, mat-progress-spinner, bard-loading-spinner, [role="progressbar"], [aria-busy="true"]'
+  ) ?? [])].some((element) => {
+    const rect = element.getBoundingClientRect?.();
+    return !rect || rect.width > 0 || rect.height > 0;
+  });
+  return { editor, remove, uploading };
+}
+
+export function injectFilesIntoGeminiComposer({ doc = document, pillEl = null, files = [] } = {}) {
+  const list = Array.isArray(files) ? files.filter(Boolean) : [];
+  if (!doc || list.length === 0) return { ok: false, method: "none", count: 0 };
+  const win = doc.defaultView || globalThis;
+  const DT = win.DataTransfer || globalThis.DataTransfer;
+  const buildTransfer = () => {
+    if (typeof DT !== "function") return null;
+    const dt = new DT();
+    for (const file of list) {
+      if (dt.items?.add) dt.items.add(file);
+    }
+    return dt;
+  };
+
+  const editor = findComposerEditor(doc, pillEl);
+  const form = editor?.closest?.("form") || null;
+  const area = editor?.closest?.("input-area-v2, .input-area-container, .text-input-field") || pillEl || null;
+
+  // 1) 优先注入原生 <input type="file">
+  const inputScopes = [area, form, doc].filter(Boolean);
+  const seenInputs = new Set();
+  for (const scope of inputScopes) {
+    if (typeof scope.querySelectorAll !== "function") continue;
+    for (const input of scope.querySelectorAll('input[type="file"]')) {
+      if (seenInputs.has(input) || input.disabled || input.closest?.("[data-gemini-bridge-host]")) continue;
+      seenInputs.add(input);
+      if (!list.every((f) => inputAcceptsFile(input, f))) continue;
+      const dt = buildTransfer();
+      if (!dt?.files) continue;
+      try {
+        input.files = dt.files;
+      } catch {
+        try {
+          Object.defineProperty(input, "files", { value: dt.files, configurable: true });
+        } catch {
+          continue;
+        }
+      }
+      input.dispatchEvent?.(new Event("input", { bubbles: true, composed: true }));
+      input.dispatchEvent?.(new Event("change", { bubbles: true, composed: true }));
+      return { ok: true, method: "file_input", count: list.length };
+    }
+  }
+
+  // 2) 回退：向 Gemini 输入区派发原生拖拽上传事件（同时支持图片与视频）
+  const dropTarget = area || form || editor || doc.body;
+  const dropTransfer = buildTransfer();
+  if (dropTarget && dropTransfer) {
+    const DragCtor = typeof win.DragEvent === "function" ? win.DragEvent : null;
+    const makeDrag = (type) => {
+      if (DragCtor) {
+        try {
+          const ev = new DragCtor(type, {
+            bubbles: true,
+            cancelable: true,
+            composed: true,
+            dataTransfer: dropTransfer,
+          });
+          if (!ev.dataTransfer || (ev.dataTransfer.files?.length ?? 0) === 0) {
+            Object.defineProperty(ev, "dataTransfer", { value: dropTransfer, configurable: true });
+          }
+          return ev;
+        } catch {}
+      }
+      const ev = new Event(type, { bubbles: true, cancelable: true, composed: true });
+      try {
+        Object.defineProperty(ev, "dataTransfer", { value: dropTransfer, configurable: true });
+      } catch {}
+      return ev;
+    };
+    dropTarget.dispatchEvent?.(makeDrag("dragenter"));
+    dropTarget.dispatchEvent?.(makeDrag("dragover"));
+    const dropEv = makeDrag("drop");
+    dropTarget.dispatchEvent?.(dropEv);
+    if (dropEv.defaultPrevented || !list.every((f) => String(f?.type || "").startsWith("image/"))) {
+      return { ok: true, method: "drop", count: list.length };
+    }
+  }
+
+  // 3) 图片专用兜底：向编辑器派发 ClipboardEvent("paste")
+  if (editor && list.every((f) => String(f?.type || "").startsWith("image/"))) {
+    const pasteTransfer = buildTransfer();
+    const ClipCtor = typeof win.ClipboardEvent === "function" ? win.ClipboardEvent : null;
+    if (pasteTransfer) {
+      let ev = null;
+      if (ClipCtor) {
+        try {
+          ev = new ClipCtor("paste", {
+            bubbles: true,
+            cancelable: true,
+            composed: true,
+            clipboardData: pasteTransfer,
+          });
+        } catch {}
+      }
+      if (!ev) {
+        ev = new Event("paste", { bubbles: true, cancelable: true, composed: true });
+      }
+      if (!ev.clipboardData || (ev.clipboardData.files?.length ?? 0) === 0) {
+        try {
+          Object.defineProperty(ev, "clipboardData", { value: pasteTransfer, configurable: true });
+        } catch {}
+      }
+      editor.focus?.();
+      editor.dispatchEvent?.(ev);
+      return { ok: true, method: "paste", count: list.length };
+    }
+  }
+
+  return { ok: false, method: "none", count: 0 };
+}
+
 function fireAtMentionPoke(editor, doc) {
   if (!isLexicalEditor(editor)) {
     const inp = makeInputEvent("input", "insertText", "@");
@@ -5737,6 +6002,11 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     completionNotificationsEnabled: transport.completionNotificationsEnabled === true,
     // 有自定义进度条时按需隐藏 Gemini 原生思考/步骤区（默认开启，纯聊天自动保留原生）
     replaceNativeSteps: transport.replaceNativeSteps !== false,
+    // 本机图片/视频原生附入状态
+    autoAttachMedia: transport.autoAttachMedia === true,
+    mediaBusyId: null,
+    autoAttemptedMediaIds: new Set(),
+    mediaAutoTimer: null,
     // 整盘访问（盘符根项目）放行开关状态：开启需二次确认，切换请求进行中时置 saving
     driveRootsConfirm: false,
     driveRootsSaving: false,
@@ -5842,6 +6112,35 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       state.replaceNativeSteps = enabled;
       renderTop();
       syncInlineProgressCard(true);
+    });
+  }
+
+  let unsubAutoAttachMedia = null;
+  if (typeof transport.getAutoAttachMedia === "function") {
+    Promise.resolve(transport.getAutoAttachMedia())
+      .then((enabled) => {
+        if (destroyed) return;
+        const nextVal = Boolean(enabled);
+        if (nextVal !== state.autoAttachMedia) {
+          state.autoAttachMedia = nextVal;
+          renderTop();
+          scheduleAutoAttachMedia();
+        }
+      })
+      .catch(() => {});
+  } else if (transport.mode !== "extension" && typeof transport.autoAttachMedia !== "boolean") {
+    try {
+      state.autoAttachMedia = localStorage.getItem("gemini_bridge_auto_attach_media_v1") === "1";
+    } catch {}
+  }
+  if (typeof transport.onAutoAttachMediaChange === "function") {
+    unsubAutoAttachMedia = transport.onAutoAttachMediaChange((nextVal) => {
+      if (destroyed) return;
+      const enabled = Boolean(nextVal);
+      if (enabled === state.autoAttachMedia) return;
+      state.autoAttachMedia = enabled;
+      renderTop();
+      scheduleAutoAttachMedia();
     });
   }
 
@@ -11425,6 +11724,217 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     return activeEl?.getAttribute?.("data-gb-note-input") === "1";
   }
 
+  function pendingMediaAttachments() {
+    if (desktop || transport.reviewOnly) return [];
+    const list = Array.isArray(state.dashboard?.mediaAttachments) ? state.dashboard.mediaAttachments : [];
+    const curPath = currentChatPath();
+    if (!curPath) return [];
+    return list.filter((item) => item?.status === "pending" && item.chatPath === curPath);
+  }
+
+  function setAutoAttachMedia(next) {
+    const enabled = Boolean(next);
+    state.autoAttachMedia = enabled;
+    if (typeof transport.setAutoAttachMedia === "function") {
+      Promise.resolve(transport.setAutoAttachMedia(enabled)).catch(() => {});
+    } else if (transport.mode !== "extension") {
+      try {
+        localStorage.setItem("gemini_bridge_auto_attach_media_v1", enabled ? "1" : "0");
+      } catch {}
+    }
+    renderTop();
+    if (enabled) scheduleAutoAttachMedia();
+  }
+
+  async function waitForMediaUpload(pillEl, before, stillHere) {
+    const deadline = Date.now() + 45000;
+    let readySince = null;
+    while (stillHere() && Date.now() < deadline) {
+      const after = composerMediaState(document, pillEl);
+      if (after.remove.length > before.remove.length && !after.uploading) {
+        readySince ??= Date.now();
+        if (Date.now() - readySince >= 350) return true;
+      } else {
+        readySince = null;
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    return false;
+  }
+
+  async function attachStagedMedia(item, { send = false, automatic = false } = {}) {
+    if (!item || state.mediaBusyId) return;
+    if (typeof transport.fetchMediaFile !== "function") {
+      showToast(tr("overlay.mediaFailed", { reason: "当前环境不支持自动附入媒体" }), "error");
+      return;
+    }
+    state.mediaBusyId = item.id;
+    renderTop();
+    try {
+      const chatPath = currentChatPath();
+      const stillHere = () => !destroyed && currentChatPath() === chatPath;
+      const file = await transport.fetchMediaFile(item.id, chatPath);
+      if (!stillHere()) return;
+      const pillEl = cachedFound?.pill || null;
+      const before = composerMediaState(document, pillEl);
+      if (automatic && (composerHasDraftText(document) || before.remove.length)) {
+        state.autoAttemptedMediaIds.delete(item.id);
+        return;
+      }
+      const injected = injectFilesIntoGeminiComposer({ doc: document, pillEl, files: [file] });
+      if (!injected.ok) {
+        throw new Error("未找到 Gemini 附件上传控件");
+      }
+      if (!await waitForMediaUpload(pillEl, before, stillHere)) {
+        if (stillHere()) throw new Error(tr("overlay.mediaUploadUnconfirmed"));
+        return;
+      }
+      const { editor, remove } = composerMediaState(document, pillEl);
+      if (!stillHere()) return;
+      const draftIsEmpty = !composerHasDraftText(document);
+      let generatedPrompt = null;
+      if (editor && draftIsEmpty) {
+        const promptKey = item.kind === "video" ? "overlay.mediaPromptVideo" : "overlay.mediaPromptImage";
+        generatedPrompt = tr(promptKey, { name: item.filename || "media" });
+        restoreEditorDraftText(editor, document, generatedPrompt, {
+          afterChip: false,
+        });
+      }
+      if (typeof transport.ackMedia === "function") {
+        await transport.ackMedia(item.id, "attached", chatPath);
+      }
+      if (!stillHere()) return;
+      const current = composerMediaState(document, pillEl);
+      const safeToAutoSend = state.autoAttachMedia && generatedPrompt &&
+        composerDraftText(document) === generatedPrompt && current.remove.length === 1;
+      const sendButton = send && !isGeminiGenerating(document) && !current.uploading &&
+        current.remove.some((button) => remove.includes(button)) && (!automatic || safeToAutoSend) &&
+        findComposerSendButton(document, pillEl);
+      if (sendButton) sendButton.click();
+      showToast(tr(sendButton ? "overlay.mediaSentToast" : "overlay.mediaAttachedToast", { name: item.filename }), "ok");
+      if (!destroyed) await refreshAll(false, false);
+    } catch (err) {
+      if (!destroyed) {
+        showToast(tr("overlay.mediaFailed", { reason: err?.message || String(err) }), "error");
+      }
+    } finally {
+      if (!destroyed) {
+        state.mediaBusyId = null;
+        renderTop();
+        scheduleAutoAttachMedia();
+      }
+    }
+  }
+
+  async function dismissStagedMedia(item) {
+    if (!item || state.mediaBusyId) return;
+    state.mediaBusyId = item.id;
+    renderTop();
+    try {
+      if (typeof transport.ackMedia === "function") {
+        await transport.ackMedia(item.id, "dismissed", currentChatPath());
+      }
+      if (!destroyed) await refreshAll(false, false);
+    } catch (err) {
+      if (!destroyed) {
+        showToast(tr("overlay.mediaFailed", { reason: err?.message || String(err) }), "error");
+      }
+    } finally {
+      if (!destroyed) {
+        state.mediaBusyId = null;
+        renderTop();
+      }
+    }
+  }
+
+  function scheduleAutoAttachMedia() {
+    clearTimeout(state.mediaAutoTimer);
+    if (destroyed || !state.autoAttachMedia || desktop || transport.reviewOnly || state.mediaBusyId) return;
+    const queue = pendingMediaAttachments();
+    if (queue.length === 0) return;
+    const next = queue.find((item) => !state.autoAttemptedMediaIds.has(item.id));
+    if (!next) return;
+    if (isGeminiGenerating(document) || composerHasDraftText(document) ||
+        composerMediaState(document, cachedFound?.pill || null).remove.length) {
+      state.mediaAutoTimer = setTimeout(() => {
+        if (!destroyed) scheduleAutoAttachMedia();
+      }, 800);
+      return;
+    }
+    state.autoAttemptedMediaIds.add(next.id);
+    attachStagedMedia(next, { send: true, automatic: true });
+  }
+
+  function renderMediaAttachmentCard() {
+    const queue = pendingMediaAttachments();
+    if (queue.length === 0) return null;
+    const item = queue[0];
+    const isVideo = item.kind === "video";
+    const busy = state.mediaBusyId === item.id;
+    const kindLabel = tr(isVideo ? "overlay.mediaKindVideo" : "overlay.mediaKindImage");
+    const badgeLabel = tr(isVideo ? "overlay.mediaBadgeVideo" : "overlay.mediaBadgeImage");
+
+    const autoCheck = el("input", {
+      type: "checkbox",
+      ...(state.autoAttachMedia ? { checked: "checked" } : {}),
+      "data-field": "media-auto-attach",
+    });
+    autoCheck.checked = state.autoAttachMedia;
+    autoCheck.addEventListener("change", () => setAutoAttachMedia(autoCheck.checked));
+    const autoLabel = el("label", { class: "gb-media-auto", title: tr("overlay.mediaAutoTitle") }, [
+      autoCheck,
+      el("span", { text: tr("overlay.mediaAutoLabel") }),
+    ]);
+
+    const dismissBtn = el("button", {
+      type: "button",
+      class: "gb-btn-ghost",
+      "data-action": "media-dismiss",
+      ...(busy ? { disabled: "disabled" } : {}),
+      text: tr("overlay.mediaDismiss"),
+    });
+    dismissBtn.addEventListener("click", () => dismissStagedMedia(item));
+
+    const attachOnlyBtn = el("button", {
+      type: "button",
+      class: "gb-btn-tonal",
+      "data-action": "media-attach-only",
+      ...(busy ? { disabled: "disabled" } : {}),
+      text: busy ? tr("overlay.mediaAttaching") : tr("overlay.mediaAttachOnly"),
+    });
+    attachOnlyBtn.addEventListener("click", () => attachStagedMedia(item, { send: false }));
+
+    const attachSendBtn = el("button", {
+      type: "button",
+      class: "gb-btn-primary",
+      "data-action": "media-attach-send",
+      ...(busy ? { disabled: "disabled" } : {}),
+      text: busy ? tr("overlay.mediaAttaching") : tr("overlay.mediaAttachSend"),
+    });
+    attachSendBtn.addEventListener("click", () => attachStagedMedia(item, { send: true }));
+
+    return el("section", { class: "gb-media-card", "data-card": "media-attach", "data-media-id": item.id }, [
+      el("div", { class: "gb-media-head" }, [
+        el("div", { class: "gb-media-title-wrap" }, [
+          el("span", { class: "gb-chip", "data-tone": "cobalt", text: badgeLabel }),
+          el("h3", { class: "gb-media-title", text: tr("overlay.mediaTitle", { kind: kindLabel }) }),
+        ]),
+        el("span", { class: "gb-chip", text: formatMediaSize(item.sizeBytes) }),
+      ]),
+      el("div", { class: "gb-media-meta" }, [
+        el("div", { class: "gb-media-name", text: item.filename }),
+        el("div", {
+          class: "gb-media-sub",
+          text: tr("overlay.mediaQueueHint", { count: queue.length }),
+        }),
+      ]),
+      el("div", { class: "gb-media-foot" }, [
+        autoLabel,
+        el("div", { class: "gb-media-actions" }, [dismissBtn, attachOnlyBtn, attachSendBtn]),
+      ]),
+    ]);
+  }
+
   function renderTop() {
     if (toolbarOnly) return;
     // Preserve the last painted request for the reverse animation.
@@ -11450,6 +11960,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     if (drawerNode && !desktop) stack.append(drawerNode);
     const approvalNode = renderApprovalCard();
     let webNode = null;
+    let mediaNode = null;
     if (approvalNode) {
       stack.append(approvalNode);
     } else if (transport.reviewOnly) {
@@ -11462,6 +11973,8 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     } else {
       webNode = renderWebConsentCard();
       if (webNode) stack.append(webNode);
+      mediaNode = renderMediaAttachmentCard();
+      if (mediaNode) stack.append(mediaNode);
     }
     if (drawerNode && desktop) stack.append(drawerNode);
 
@@ -11473,7 +11986,8 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       !state.toast &&
       !pickerNode &&
       !approvalNode &&
-      !webNode
+      !webNode &&
+      !mediaNode
     ) {
       const curWrap = topRoot.querySelector(".gb-notes-wrap");
       const nextWrap = stack.querySelector(".gb-notes-wrap");
@@ -11570,11 +12084,15 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     return false;
   }
 
-  function composerHasDraftText(doc) {
+  function composerDraftText(doc) {
     const editor = findComposerEditor(doc);
-    if (!editor) return false;
+    if (!editor) return "";
     const raw = typeof editor.value === "string" ? editor.value : editor.textContent || "";
-    return raw.replace(/\u200b/g, "").trim().length > 0;
+    return raw.replace(/[\u200b\ufeff]/g, "").trim();
+  }
+
+  function composerHasDraftText(doc) {
+    return composerDraftText(doc).length > 0;
   }
 
   function isGeminiGenerating(doc) {
@@ -14186,6 +14704,8 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
             : null,
           apps: state.approvals.map((a) => [a.id, a.status, a.source]),
           notes: (state.dashboard?.ownerNotes ?? []).map((n) => [n.id, n.status, n.from]),
+          media: (state.dashboard?.mediaAttachments ?? []).map((m) => [m.id, m.status]),
+          mediaAuto: state.autoAttachMedia,
           progress: (state.dashboard?.progressUpdates ?? []).slice(0, 6).map((p) => [p.id, p.stage, p.needAttention]),
           acts: state.activities.slice(0, 8).map((a) => `${a.id}:${a.status}`),
         });
@@ -14209,6 +14729,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         scanFileCardBlocks();
         syncInlineProgressCard();
         updateBackgroundCompletionTracker();
+        scheduleAutoAttachMedia();
         if (queuedRefresh) {
           const next = queuedRefresh;
           const resolve = queuedRefreshResolve;
@@ -14587,6 +15108,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     unsubLangChange?.();
     unsubSkipStorage?.();
     unsubReplaceNativeSteps?.();
+    unsubAutoAttachMedia?.();
     unsubCompletionStorage?.();
     unsubConnectorStorage?.();
     bottomRoot.removeEventListener("mouseenter", onIslandMouseEnter);
@@ -14638,6 +15160,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     clearTimeout(dotAbsorbTimer);
     clearTimeout(updateCheckTimer);
     clearTimeout(islandHoverTimer);
+    clearTimeout(state.mediaAutoTimer);
     clearInterval(countdownTimer);
     resetBgCompletionTracker();
     const pendingResolve = queuedRefreshResolve;

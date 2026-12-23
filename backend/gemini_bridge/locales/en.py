@@ -62,6 +62,7 @@ MESSAGES = {
     "approval.impact.power_status": "Check this connection's power requests and this computer's availability.",
     "approval.impact.read_file": "Read a file.",
     "approval.impact.read_image": "Read an image.",
+    "approval.impact.read_video": "Read a video.",
     "approval.impact.read_lines": "Read lines from a file.",
     "approval.impact.read_project_files": "Read project files.",
     "approval.impact.run_command": "Run a local command in {cwd}.",

@@ -13,13 +13,21 @@ from starlette.applications import Starlette
 from starlette.routing import Route
 
 from gemini_bridge.control_store import KEYS
-from gemini_bridge.files import MAX_IMAGE_BYTES, add_file_tools, image_result, make_download_handler
+from gemini_bridge.files import (
+    MAX_IMAGE_BYTES,
+    add_file_tools,
+    image_result,
+    make_download_handler,
+    make_internal_media_handler,
+)
+from gemini_bridge.native_host import dispatch as native_dispatch
 from gemini_bridge.owner_auth import OwnerAuth
 from gemini_bridge.permission_engine import Permissions, ProtectedMCP
 from gemini_bridge.plugins import PluginContext
 from gemini_bridge.project_registry import Projects
 
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jDrsAAAAASUVORK5CYII=")
+MP4 = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2mp41"
 
 
 class Owner(OwnerAuth):
@@ -138,6 +146,66 @@ class ReadImageTests(unittest.IsolatedAsyncioTestCase):
             stream.truncate(MAX_IMAGE_BYTES + 1)
         with self.assertRaisesRegex(ValueError, "byte limit"):
             image_result(large, MAX_IMAGE_BYTES)
+
+    async def test_web_session_stages_image_and_video_for_loopback_stream(self):
+        video_path = self.project / "clip.mp4"
+        video_path.write_bytes(MP4)
+        engine = self.make_engine(self.auth.issuer, self.auth.create_download_ticket)
+        ticket = engine.store.chat_ticket(self.auth.issuer, "fixture-link", "/app/media-demo")["sessionToken"]
+
+        img_res = await engine.call("fixture-link", "read_image", {"path": "ok.png", "session_id": ticket})
+        self.assertEqual(len(img_res.content), 1)
+        img_payload = json.loads(img_res.content[0].text)
+        self.assertEqual(img_payload["status"], "staged_for_web_attachment")
+        self.assertEqual(img_payload["kind"], "image")
+        self.assertEqual(img_payload["mime_type"], "image/png")
+        img_id = img_payload["media_id"]
+
+        vid_res = await engine.call("fixture-link", "read_video", {"path": "clip.mp4", "session_id": ticket})
+        vid_payload = json.loads(vid_res.content[0].text)
+        self.assertEqual(vid_payload["status"], "staged_for_web_attachment")
+        self.assertEqual(vid_payload["kind"], "video")
+        self.assertEqual(vid_payload["mime_type"], "video/mp4")
+        vid_id = vid_payload["media_id"]
+
+        listed = engine.store.list_media_attachments(self.auth.issuer, chat_path="/app/media-demo")
+        self.assertEqual([item["id"] for item in listed], [img_id, vid_id])
+        self.assertNotIn("token", listed[0])
+
+        with patch("gemini_bridge.native_host.health", return_value=(self.auth.issuer, {"port": 47645, "origin": self.auth.issuer})):
+            prep = native_dispatch({"v": 1, "op": "media.prepare", "id": vid_id, "chatPath": "/app/media-demo"}, directory=self.state)
+        self.assertTrue(prep["ok"])
+        self.assertEqual(prep["data"]["url"], f"http://127.0.0.1:47645/internal/media/{vid_id}")
+        media_token = prep["data"]["token"]
+
+        handler = make_internal_media_handler(engine.store, self.auth.issuer)
+        app = Starlette(routes=[Route("/internal/media/{media_id}", handler)])
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 55555)), base_url="http://127.0.0.1") as client:
+            bad = await client.get(f"/internal/media/{vid_id}", headers={"X-Gemini-Bridge-Media-Token": "wrong"})
+            self.assertEqual(bad.status_code, 404)
+            forwarded = await client.get(
+                f"/internal/media/{vid_id}",
+                headers={"X-Gemini-Bridge-Media-Token": media_token, "X-Forwarded-For": "1.2.3.4"},
+            )
+            self.assertEqual(forwarded.status_code, 403)
+            ok = await client.get(f"/internal/media/{vid_id}", headers={"X-Gemini-Bridge-Media-Token": media_token})
+            self.assertEqual(ok.status_code, 200)
+            self.assertEqual(ok.headers["content-type"], "video/mp4")
+            self.assertEqual(ok.content, MP4)
+
+        with patch("gemini_bridge.native_host.health", return_value=(self.auth.issuer, {"port": 47645, "origin": self.auth.issuer})):
+            ack = native_dispatch(
+                {"v": 1, "op": "media.ack", "id": vid_id, "status": "attached", "chatPath": "/app/media-demo"},
+                directory=self.state,
+            )
+        self.assertTrue(ack["ok"])
+        remaining = engine.store.list_media_attachments(self.auth.issuer, chat_path="/app/media-demo")
+        self.assertEqual([item["id"] for item in remaining], [img_id])
+
+    async def test_read_video_rejects_non_video_file(self):
+        engine = self.make_engine(self.auth.issuer)
+        with self.assertRaisesRegex(Exception, "Expected an MP4"):
+            await engine.call("fixture-link", "read_video", {"path": "fake.png"})
 
 
 if __name__ == "__main__":

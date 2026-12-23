@@ -20,7 +20,7 @@ from .workspace_admin import WorkspaceAdmin
 from .settings import write_json
 from .command_runtime import register_commands
 from .connection_diagnostics import ConnectionTrace, TraceMiddleware
-from .files import add_file_tools, make_download_handler, make_upload_handler
+from .files import add_file_tools, make_download_handler, make_internal_media_handler, make_upload_handler
 from .git_tools import add_git_tools
 from .local_runtime import reap_dead_dirs
 from .owner_auth import OwnerAuth, SCOPE, ensure_secret_url_token, secret_connection_id
@@ -58,6 +58,8 @@ def server_instructions(platform: str | None = None) -> str:
         "instruction files, and available tasks. Review inline_instructions or project_instructions before editing. "
         "Read truncated instructions in full and call file_access_scope again after context compression. "
         "Use `search_files`, `list_directory`, `read_lines`, `read_project_files`, and `read_file` to read local code; "
+        "use `read_image` and `read_video` for local images/videos (in Gemini web chat they stage real media to the "
+        "Dynamic Island for native multimodal upload instead of JSON); "
         "prefer `apply_patch` for targeted edits or `write_file` to create/replace files; "
         "for multiple files, prefer `patch_project_files` or `write_project_files` to reduce tool calls (多文件改动优先批量处理); "
         "use `git_read` / `git_exec` for local Git repositories; and use `run_command` / `run_task` for local commands. "
@@ -246,6 +248,9 @@ def build_app(
     mcp.custom_route("/download/{ticket}", methods=["GET"])(
         make_download_handler(auth.consume_download_ticket, authorize=permissions.verify_ticket)
     )
+    mcp.custom_route("/internal/media/{media_id}", methods=["GET"])(
+        make_internal_media_handler(permissions.store, origin)
+    )
 
     @mcp.custom_route("/healthz", methods=["GET"])
     async def health(request):
@@ -275,7 +280,7 @@ def build_app(
 
     async def cleanup():
         while True:
-            for operation in (auth.purge_expired, *extensions.cleanup):
+            for operation in (auth.purge_expired, permissions.store.purge_expired_media, *extensions.cleanup):
                 try:
                     await asyncio.to_thread(operation)
                 except (OSError, sqlite3.Error):

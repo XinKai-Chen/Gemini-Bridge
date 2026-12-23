@@ -8,6 +8,7 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from .files import build_path_guard, git_exclusions
+from .platform_files import git_safe_directory_args
 from .project_registry import require_git
 
 
@@ -156,7 +157,7 @@ def _run_git_sync(
     timeout_seconds: float,
     output_limit: int,
 ) -> dict:
-    command = [git_bin, "-C", str(repo_dir), *cmd_args]
+    command = [git_bin, *git_safe_directory_args(repo_dir), "-C", str(repo_dir), *cmd_args]
     # Keep implicit exclusions out of the user-visible command (folder names
     # can themselves be private). These commands support Git pathspecs.
     if cmd_args[0] in {"status", "log", "diff", "show", "ls-files", "grep", "add", "restore", "rm"}:

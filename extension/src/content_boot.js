@@ -44,9 +44,18 @@
   const SKIP_KEY = "gemini_bridge_skip_web_consent_v2";
   const NOTIFY_KEY = "gemini_bridge_completion_notifications_v1";
   const REPLACE_NATIVE_STEPS_KEY = "gemini_bridge_replace_native_steps_v1";
+  const AUTO_ATTACH_MEDIA_KEY = "gemini_bridge_auto_attach_media_v1";
   const CONNECTION_ID_KEY = "gemini_bridge_preferred_connection_id";
   const CONNECTOR_NAME_KEY = "gemini_bridge_connector_name";
   const DISMISSED_UPDATE_KEY = "gemini_bridge_dismissed_update_v1";
+
+  function base64ToUint8Array(b64) {
+    const bin = atob(b64);
+    const len = bin.length;
+    const out = new Uint8Array(len);
+    for (let i = 0; i < len; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
 
   function storageGetRaw(key, fallback) {
     const area = ext?.storage?.local;
@@ -97,10 +106,11 @@
     };
   }
 
-  const [preferredConnectionId, completionNotificationsEnabled, replaceNativeStepsRaw] = await Promise.all([
+  const [preferredConnectionId, completionNotificationsEnabled, replaceNativeStepsRaw, autoAttachMediaRaw] = await Promise.all([
     storageGetRaw(CONNECTION_ID_KEY, ""),
     storageGetRaw(NOTIFY_KEY, false),
     storageGetRaw(REPLACE_NATIVE_STEPS_KEY, true),
+    storageGetRaw(AUTO_ATTACH_MEDIA_KEY, true),
   ]);
   const transport = {
     mode: "extension",
@@ -169,6 +179,29 @@
     openDesktopTab: (tab) => sendOp("desktop.openTab", { tab }),
     setLanguage: (lang) => sendOp("prefs.setLanguage", { lang }),
     setDriveRoots: (allowed) => sendOp("access.setDriveRoots", { allowed: Boolean(allowed) }),
+    fetchMediaFile: async (id, chatPath = null) => {
+      const meta = await sendOp("media.fetchStart", { id, ...(chatPath ? { chatPath } : {}) });
+      const parts = [];
+      for (let i = 0; i < meta.chunkCount; i++) {
+        const chunk = await sendOp("media.fetchChunk", { id: meta.id, index: i });
+        parts.push(base64ToUint8Array(chunk.chunkBase64 || ""));
+      }
+      const FileCtor = globalThis.File;
+      if (typeof FileCtor === "function") {
+        return new FileCtor(parts, meta.filename || "media.bin", {
+          type: meta.mimeType || "application/octet-stream",
+        });
+      }
+      const blob = new Blob(parts, { type: meta.mimeType || "application/octet-stream" });
+      blob.name = meta.filename || "media.bin";
+      return blob;
+    },
+    ackMedia: (id, status, chatPath = null) =>
+      sendOp("media.ack", { id, status, ...(chatPath ? { chatPath } : {}) }),
+    autoAttachMedia: autoAttachMediaRaw !== false,
+    getAutoAttachMedia: () => storageGetRaw(AUTO_ATTACH_MEDIA_KEY, true).then((value) => value !== false),
+    setAutoAttachMedia: (value) => storageSetRaw(AUTO_ATTACH_MEDIA_KEY, Boolean(value)),
+    onAutoAttachMediaChange: (listener) => storageOnChangeRaw(AUTO_ATTACH_MEDIA_KEY, (v) => listener(v !== false)),
     getSkipWebConsent: () => storageGetRaw(SKIP_KEY, false).then(Boolean),
     setSkipWebConsent: (value) => storageSetRaw(SKIP_KEY, Boolean(value)),
     onSkipWebConsentChange: (listener) => storageOnChangeRaw(SKIP_KEY, (v) => listener(Boolean(v))),

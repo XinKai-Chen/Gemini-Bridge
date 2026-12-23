@@ -87,6 +87,7 @@ def dashboard(directory, store, instance, service, chat_path=None):
     if store:
         capabilities["ownerNoteScopes"] = True
         capabilities["progressUpdates"] = True
+        capabilities["mediaAttach"] = True
     capabilities["uiLanguage"] = True
     capabilities["launchDesktop"] = True
     if sys.platform == "win32":
@@ -119,6 +120,7 @@ def dashboard(directory, store, instance, service, chat_path=None):
         "uiLanguage": ui_language_payload(directory),
         "ownerNotes": store.list_notes(10) if store else [],
         "progressUpdates": store.list_progress(20) if store else [],
+        "mediaAttachments": store.list_media_attachments(instance, chat_path=chat_path) if store else [],
         "chatSessions": store.list_chat_sessions(instance, chat_path=chat_path) if store else [],
         **summary,
     }
@@ -155,6 +157,8 @@ def dispatch(request, directory=None):
             "access.setDriveRoots": {"allowed"},
             "desktop.launch": set(),
             "desktop.openTab": {"tab"},
+            "media.prepare": {"id"},
+            "media.ack": {"id", "status"},
         }
         op = request.get("op")
         if not isinstance(op, str) or op not in fields:
@@ -173,6 +177,8 @@ def dispatch(request, directory=None):
             fields[op] |= set(request) & {"draftToken", "lookupOnly"}
         if op == "approvals.list" and "cursor" in request:
             fields[op] = {"cursor"}
+        if op in ("media.prepare", "media.ack") and "chatPath" in request:
+            fields[op].add("chatPath")
         if request.keys() != fields[op] | {"v", "op"}:
             return error("invalid_request", t("native.invalid_fields", directory=directory))
         if op == "notify.send":
@@ -290,6 +296,18 @@ def dispatch(request, directory=None):
             data = store.approvals(request.get("cursor"))
         elif op == "approvals.decide":
             data = store.decide(request["id"], request["decision"], instance=instance)
+        elif op == "media.prepare":
+            item = store.prepare_media(instance, request["id"], chat_path=request.get("chatPath"))
+            port = service.get("port")
+            if not isinstance(port, int) or port <= 0:
+                return error("unavailable", t("native.service_unavailable", directory=directory))
+            data = {
+                **item,
+                "port": port,
+                "url": f"http://127.0.0.1:{port}/internal/media/{item['id']}",
+            }
+        elif op == "media.ack":
+            data = store.ack_media(instance, request["id"], request["status"], chat_path=request.get("chatPath"))
         else:
             data = store.activity(request["cursor"])
         return {"v": 1, "ok": True, "data": data}

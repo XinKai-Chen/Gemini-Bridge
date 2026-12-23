@@ -8,8 +8,14 @@ import shutil
 import stat
 from pathlib import Path
 
-from .files import build_path_guard, excluded, git_exclusions
-from .platform_files import open_read, validate_windows_path
+from .files import allow_new_unc, build_path_guard, excluded, git_exclusions
+from .platform_files import (
+    git_safe_directory_args,
+    mapped_drive_unc_anchor,
+    open_read,
+    unc_anchor,
+    validate_windows_path,
+)
 
 
 def open_instruction(path):
@@ -50,7 +56,10 @@ def git(checkout, *args):
         env = environment() | env
     kwargs = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
     return subprocess.run(
-        [require_git(), "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(checkout), *args],
+        [
+            require_git(), "--no-optional-locks", "-c", "core.fsmonitor=false",
+            *git_safe_directory_args(checkout), "-C", str(checkout), *args,
+        ],
         env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=12, **kwargs,
     ).stdout
 
@@ -85,7 +94,33 @@ class Projects:
     def __init__(self, config, root, bridge):
         self._snapshot = contextvars.ContextVar("project_registry_snapshot", default=None)
         self._config = json.loads(Path(config).read_text(encoding="utf-8"))
-        self.guard, self.protected = build_path_guard(root, bridge)
+        self.guard, self.protected = build_path_guard(
+            root, bridge, allowed_unc_anchors=self._allowed_unc_anchors,
+        )
+
+    def _allowed_unc_anchors(self) -> set[str]:
+        anchors = set()
+        for spec in self.config.get("projects", {}).values():
+            root_val = spec.get("root")
+            if not isinstance(root_val, str) or not root_val:
+                continue
+            anchor = unc_anchor(root_val)
+            if anchor is not None:
+                anchors.add(anchor.casefold())
+            elif os.name == "nt":
+                drive = Path(root_val).drive
+                mapped = mapped_drive_unc_anchor(drive) if drive else None
+                if mapped is not None:
+                    anchors.add(mapped.casefold())
+        return anchors
+
+    @contextmanager
+    def allow_unc_registration(self):
+        token = allow_new_unc.set(True)
+        try:
+            yield
+        finally:
+            allow_new_unc.reset(token)
 
     @property
     def config(self):

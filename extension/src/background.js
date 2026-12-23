@@ -2,10 +2,12 @@
 // 安全边界：严格校验消息来自本扩展在 https://gemini.google.com 顶层帧内的内容脚本，仅白名单转发 v1 控制面操作。
 
 import {
+  ackMedia,
   addWorkspace,
   cancelNote,
   chatTicket,
   pickWorkspaceDirectory,
+  prepareMedia,
   removeWorkspace,
   resolveFileCard,
   revealFileCard,
@@ -38,6 +40,87 @@ const RELEASES_URL = `${REPO_URL}/releases/latest`;
 const LATEST_RELEASE_API = `https://api.github.com/repos/${REPO_SLUG}/releases/latest`;
 const UPDATE_CACHE_KEY = "gemini_bridge_update_cache_v1";
 const UPDATE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const MEDIA_CHUNK_SIZE = 3 * 1024 * 1024;
+const MEDIA_CACHE_TTL_MS = 120 * 1000;
+const fetchedMediaCache = new Map();
+
+function pruneMediaCache() {
+  const now = Date.now();
+  for (const [id, entry] of fetchedMediaCache) {
+    if (!entry || entry.expiresAt <= now) fetchedMediaCache.delete(id);
+  }
+  while (fetchedMediaCache.size > 3) {
+    fetchedMediaCache.delete(fetchedMediaCache.keys().next().value);
+  }
+}
+
+function bytesToBase64(bytes) {
+  let binary = "";
+  const sliceSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += sliceSize) {
+    const sub = bytes.subarray(i, Math.min(i + sliceSize, bytes.length));
+    binary += String.fromCharCode.apply(null, sub);
+  }
+  return btoa(binary);
+}
+
+async function startMediaFetch(id, chatPath = null) {
+  pruneMediaCache();
+  const prep = await prepareMedia(id, chatPath);
+  const url = String(prep?.url || "");
+  const token = String(prep?.token || "");
+  if (!/^http:\/\/127\.0\.0\.1:\d+\/internal\/media\/med_[0-9a-f]{24}$/.test(url) || !token) {
+    throw Object.assign(new Error("本机媒体传输地址无效。"), { code: "invalid_request" });
+  }
+  const resp = await fetch(url, {
+    method: "GET",
+    headers: { "X-Gemini-Bridge-Media-Token": token },
+    cache: "no-store",
+  });
+  if (!resp.ok) {
+    throw Object.assign(new Error(`拉取本机媒体失败（HTTP ${resp.status}）。`), {
+      code: resp.status === 404 ? "not_found" : "transport",
+    });
+  }
+  const buf = await resp.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  const chunkCount = Math.max(1, Math.ceil(bytes.length / MEDIA_CHUNK_SIZE));
+  fetchedMediaCache.set(prep.id, {
+    bytes,
+    chunkSize: MEDIA_CHUNK_SIZE,
+    chunkCount,
+    expiresAt: Date.now() + MEDIA_CACHE_TTL_MS,
+  });
+  pruneMediaCache();
+  return {
+    id: prep.id,
+    kind: prep.kind,
+    filename: prep.filename,
+    mimeType: prep.mimeType,
+    sizeBytes: bytes.length,
+    chunkSize: MEDIA_CHUNK_SIZE,
+    chunkCount,
+  };
+}
+
+function readMediaChunk(id, index) {
+  pruneMediaCache();
+  const entry = fetchedMediaCache.get(id);
+  if (!entry) {
+    throw Object.assign(new Error("本机媒体缓存已过期，请重试附入。"), { code: "not_found" });
+  }
+  const idx = Number(index);
+  if (!Number.isInteger(idx) || idx < 0 || idx >= entry.chunkCount) {
+    throw Object.assign(new Error("媒体分片序号无效。"), { code: "invalid_request" });
+  }
+  const start = idx * entry.chunkSize;
+  const end = Math.min(start + entry.chunkSize, entry.bytes.length);
+  const chunkBase64 = bytesToBase64(entry.bytes.subarray(start, end));
+  if (idx === entry.chunkCount - 1) {
+    fetchedMediaCache.delete(id);
+  }
+  return { id, index: idx, chunkBase64 };
+}
 
 function parseSemver(raw) {
   const cleaned = String(raw ?? "").trim().replace(/^v/i, "");
@@ -357,6 +440,13 @@ async function handleOperation(message, sender) {
       return setLanguage(message.lang);
     case "access.setDriveRoots":
       return setDriveRoots(message.allowed);
+    case "media.fetchStart":
+      return startMediaFetch(message.id, message.chatPath ?? null);
+    case "media.fetchChunk":
+      return readMediaChunk(message.id, message.index);
+    case "media.ack":
+      fetchedMediaCache.delete(message.id);
+      return ackMedia(message.id, message.status, message.chatPath ?? null);
     case "update.check":
       return checkRepoUpdate({ force: Boolean(message.force) });
     case "notify.completion":

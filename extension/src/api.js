@@ -223,6 +223,16 @@ export const setLanguage = (lang) =>
 export const sendDesktopNotification = (title, message) =>
   request("notify.send", { title: String(title ?? ""), message: String(message ?? "") });
 
+export const prepareMedia = (id, chatPath = null) =>
+  request("media.prepare", { id: String(id ?? ""), ...(chatPath ? { chatPath } : {}) });
+
+export const ackMedia = (id, status, chatPath = null) =>
+  request("media.ack", {
+    id: String(id ?? ""),
+    status: String(status ?? ""),
+    ...(chatPath ? { chatPath } : {}),
+  });
+
 // 以下为独立桌面伴侣专属桥接调用（浏览器扩展环境不使用）
 export async function getDesktopInfo() {
   const api = await waitForDesktopApi();

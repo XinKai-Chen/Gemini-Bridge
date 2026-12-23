@@ -8,8 +8,10 @@ import json
 import mimetypes
 import os
 import shlex
+import shutil
 import sqlite3
 import stat
+import subprocess
 import tempfile
 import sys
 from pathlib import Path
@@ -22,11 +24,20 @@ from pydantic import Field
 from starlette.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
 
-from .platform_files import check_reparse, open_read, pin_parents, set_file_mode, validate_windows_path, windows_move
+from .platform_files import (
+    check_reparse,
+    open_read,
+    pin_parents,
+    set_file_mode,
+    unc_anchor,
+    validate_windows_path,
+    windows_move,
+)
 
 
 path_bindings = contextvars.ContextVar("bridge_path_bindings", default=None)
 before_publish = contextvars.ContextVar("bridge_before_publish", default=None)
+allow_new_unc = contextvars.ContextVar("bridge_allow_new_unc", default=False)
 # Per-call snapshot, propagated to worker threads by asyncio.to_thread.
 excluded_roots = contextvars.ContextVar("bridge_excluded_roots", default=())
 
@@ -42,6 +53,9 @@ def git_exclusions(checkout):
 READ_SIZE = 64 * 1024
 MAX_READ_BYTES = 1024 * 1024
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_WEB_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_VIDEO_BYTES = 100 * 1024 * 1024
+MAX_VIDEO_LIMIT_BYTES = 200 * 1024 * 1024
 MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024
 _LIBC = None if os.name == "nt" else ctypes.CDLL(None, use_errno=True)
 
@@ -114,7 +128,7 @@ def _write_bytes(target, data, overwrite):
     return len(data)
 
 
-def build_path_guard(root: Path, bridge_dir: Path):
+def build_path_guard(root: Path, bridge_dir: Path, *, allowed_unc_anchors=None):
     """Build a path resolver enforcing root and protected-path boundaries."""
     home = Path.home()
     sensitive = [bridge_dir, Path(__file__).parent, home / ".ssh", home / ".gnupg", home / ".config"]
@@ -129,6 +143,14 @@ def build_path_guard(root: Path, bridge_dir: Path):
         sensitive.extend((home / ".mozilla", home / ".local/share/keyrings", home / "Library"))
     blocked = tuple(path.resolve() for path in sensitive)
 
+    def _check_unc_allowed(target_path):
+        anchor = unc_anchor(target_path)
+        if anchor is None or allow_new_unc.get():
+            return
+        allowed = allowed_unc_anchors() if callable(allowed_unc_anchors) else allowed_unc_anchors
+        if allowed is not None and anchor.casefold() not in allowed:
+            raise PermissionError("Network path is outside registered workspaces.")
+
     def get_path(value: str) -> Path:
         if os.name == "nt":
             validate_windows_path(value)
@@ -136,13 +158,12 @@ def build_path_guard(root: Path, bridge_dir: Path):
         if not source.is_absolute():
             source = (home if root is None or root == Path("/") else root) / source
         if os.name == "nt":
-            import win32file
-            if win32file.GetDriveType(source.anchor) == 4:
-                raise PermissionError("Network drives are outside the local project boundary.")
+            _check_unc_allowed(source)
             check_reparse(source)
         p = source.resolve()
         if os.name == "nt":
             validate_windows_path(p)
+            _check_unc_allowed(p)
             if len(p.parts) > 1 and p.parts[1].casefold() in {"$recycle.bin", "system volume information"}:
                 raise PermissionError("This is a protected Windows directory.")
         bindings = path_bindings.get()
@@ -171,6 +192,126 @@ def image_format(data: bytes) -> str:
     if len(data) >= 14 and data.startswith((b"GIF87a", b"GIF89a")) and data.endswith(b";"):
         return "gif"
     raise ValueError("Expected a PNG, JPEG, WebP or GIF image.")
+
+
+def web_image_format(header: bytes, file_size: int) -> tuple[str, str]:
+    """Validate image magic bytes without loading giant files into memory."""
+    if len(header) >= 24 and header.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"):
+        return "png", "image/png"
+    if len(header) >= 4 and header.startswith(b"\xff\xd8\xff"):
+        return "jpeg", "image/jpeg"
+    if (
+        len(header) >= 16
+        and header.startswith(b"RIFF")
+        and int.from_bytes(header[4:8], "little") == file_size - 8
+        and header[8:12] == b"WEBP"
+        and header[12:16] in (b"VP8 ", b"VP8L", b"VP8X")
+    ):
+        return "webp", "image/webp"
+    if len(header) >= 14 and header.startswith((b"GIF87a", b"GIF89a")):
+        return "gif", "image/gif"
+    if len(header) >= 26 and header.startswith(b"BM"):
+        return "bmp", "image/bmp"
+    raise ValueError("Expected a PNG, JPEG, WebP, GIF or BMP image.")
+
+
+def video_format(header: bytes) -> tuple[str, str]:
+    """Validate video container magic bytes and return (format_name, mime_type)."""
+    if len(header) >= 12 and header[4:8] == b"ftyp":
+        brand = header[8:12]
+        if brand == b"qt  ":
+            return "mov", "video/quicktime"
+        return "mp4", "video/mp4"
+    if len(header) >= 4 and header.startswith(b"\x1a\x45\xdf\xa3"):
+        if b"webm" in header[:128].lower():
+            return "webm", "video/webm"
+        return "mkv", "video/x-matroska"
+    if len(header) >= 12 and header.startswith(b"RIFF") and header[8:12] == b"AVI ":
+        return "avi", "video/x-msvideo"
+    if len(header) >= 4 and header.startswith(b"OggS"):
+        return "ogg", "video/ogg"
+    if len(header) >= 4 and header[:4] in (b"\x00\x00\x01\xba", b"\x00\x00\x01\xb3"):
+        return "mpeg", "video/mpeg"
+    if len(header) >= 4 and header.startswith(b"FLV\x01"):
+        return "flv", "video/x-flv"
+    raise ValueError("Expected an MP4, MOV, WebM, MKV, AVI, OGG, MPEG or FLV video.")
+
+
+def _probe_video_metadata(path: Path) -> dict:
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return {}
+    kwargs = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe, "-v", "error", "-print_format", "json",
+                "-show_format", "-show_streams", str(path),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            timeout=4,
+            **kwargs,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return {}
+        info = json.loads(proc.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+    meta = {}
+    fmt_info = info.get("format") if isinstance(info, dict) else None
+    if isinstance(fmt_info, dict) and fmt_info.get("duration"):
+        try:
+            meta["duration_sec"] = round(float(fmt_info["duration"]), 2)
+        except (TypeError, ValueError):
+            pass
+    for stream in (info.get("streams") or []) if isinstance(info, dict) else []:
+        if not isinstance(stream, dict):
+            continue
+        codec_type = stream.get("codec_type")
+        if codec_type == "video" and "video_codec" not in meta:
+            if stream.get("codec_name"):
+                meta["video_codec"] = str(stream["codec_name"])
+            if stream.get("width") and stream.get("height"):
+                meta["width"] = int(stream["width"])
+                meta["height"] = int(stream["height"])
+        elif codec_type == "audio" and "audio_codec" not in meta:
+            if stream.get("codec_name"):
+                meta["audio_codec"] = str(stream["codec_name"])
+    return meta
+
+
+def inspect_media_file(path: Path, kind: Literal["image", "video"], max_bytes: int) -> dict:
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise ValueError(f"Only regular {kind} files may be read.")
+    fd = open_read(path)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"Only regular {kind} files may be read.")
+        if info.st_size <= 0:
+            raise ValueError(f"Empty {kind} file.")
+        if info.st_size > max_bytes:
+            raise ValueError(f"{kind.capitalize()} exceeds the byte limit.")
+        header = stream.read(4096)
+    if kind == "image":
+        fmt, mime_type = web_image_format(header, info.st_size)
+        extra = {}
+    else:
+        fmt, mime_type = video_format(header)
+        extra = _probe_video_metadata(path)
+    return {
+        "path": str(path),
+        "filename": path.name,
+        "kind": kind,
+        "format": fmt,
+        "mime_type": mime_type,
+        "bytes": int(info.st_size),
+        **extra,
+    }
 
 
 def image_result(
@@ -296,15 +437,118 @@ def add_file_tools(
     @mcp.tool(annotations=read_only)
     async def read_image(
         path: str,
-        max_bytes: Annotated[int, Field(ge=1, le=MAX_IMAGE_BYTES)] = MAX_IMAGE_BYTES,
+        max_bytes: Annotated[int, Field(ge=1, le=MAX_WEB_IMAGE_BYTES)] = MAX_WEB_IMAGE_BYTES,
+        delivery: Literal["auto", "web_attach", "mcp_native"] = "auto",
     ) -> list:
-        """Return MCP image content for a local project image or window_screenshot PNG（返回本机图片的 MCP 图像内容，是否可见取决于当前客户端是否支持渲染 MCP 图像；若客户端仅显示元数据 JSON，请改用 create_download_url）. Limits each call to 5 MiB."""
+        """Read a local project image or window_screenshot PNG（读取本机项目图片或窗口截图；在 Gemini 网页会话中会自动推送到灵动岛以原生图片附件上传给 Gemini 视觉模型，而非仅返回 JSON；纯 MCP 客户端默认返回 MCP 图像内容）."""
+        from .control_store import CHAT_PATH
+        from .permission_scope import current_session
+
         permissions = getattr(mcp, "permissions", None)
-        target = Path(permissions.current_call()[1].targets[0]) if permissions else get_path(path)
+        cid, scope, _ = permissions.current_call() if permissions else (None, None, None)
+        target = Path(scope.targets[0]) if scope else get_path(path)
+        session = current_session.get()
+        chat_path = session.get("path") if isinstance(session, dict) else None
+        has_web_chat = bool(
+            permissions is not None
+            and isinstance(chat_path, str)
+            and CHAT_PATH.fullmatch(chat_path)
+        )
+        use_web_attach = (delivery == "web_attach") or (delivery == "auto" and has_web_chat)
+        if use_web_attach:
+            if not has_web_chat:
+                raise ValueError("web_attach requires an active Gemini web chat session.")
+            meta = await asyncio.to_thread(inspect_media_file, target, "image", max_bytes)
+            staged = await asyncio.to_thread(
+                permissions.store.stage_media,
+                permissions.auth.issuer,
+                cid,
+                chat_path,
+                project=scope.project,
+                kind="image",
+                path=target,
+                filename=target.name,
+                mime_type=meta["mime_type"],
+                size_bytes=meta["bytes"],
+                session_token=session.get("token"),
+            )
+            payload = {
+                "status": "staged_for_web_attachment",
+                "media_id": staged["id"],
+                "chat_path": chat_path,
+                **meta,
+                "instruction": (
+                    "The real image file has been pushed to the Gemini Bridge Dynamic Island in this web chat "
+                    "for native image upload. Do NOT guess visual details from metadata; briefly ask the user "
+                    "to click Attach & Send in the Dynamic Island (or wait for auto-attach) and then analyze "
+                    "the uploaded image in the next turn."
+                ),
+            }
+            return [json.dumps(payload, ensure_ascii=False)]
+
+        native_limit = min(max_bytes, MAX_IMAGE_BYTES)
         return await asyncio.to_thread(
-            image_result, target, max_bytes,
+            image_result, target, native_limit,
             upload_issuer=upload_issuer, create_download_ticket=create_download_ticket,
         )
+
+    @mcp.tool(annotations=read_only)
+    async def read_video(
+        path: str,
+        max_bytes: Annotated[int, Field(ge=1, le=MAX_VIDEO_LIMIT_BYTES)] = MAX_VIDEO_BYTES,
+    ) -> dict:
+        """Stage a local project video (MP4/MOV/WebM/MKV/AVI/OGG/MPEG/FLV) for native multimodal upload in Gemini Web（读取本机项目视频并推送到 Gemini 网页灵动岛作为原生视频附件上传，让 Gemini 直接观看画面与音轨，而非传 JSON）. Limits each call to 100 MiB by default (up to 200 MiB)."""
+        from .control_store import CHAT_PATH
+        from .permission_scope import current_session
+
+        permissions = getattr(mcp, "permissions", None)
+        cid, scope, _ = permissions.current_call() if permissions else (None, None, None)
+        target = Path(scope.targets[0]) if scope else get_path(path)
+        meta = await asyncio.to_thread(inspect_media_file, target, "video", max_bytes)
+        session = current_session.get()
+        chat_path = session.get("path") if isinstance(session, dict) else None
+        has_web_chat = bool(
+            permissions is not None
+            and isinstance(chat_path, str)
+            and CHAT_PATH.fullmatch(chat_path)
+        )
+        if has_web_chat:
+            staged = await asyncio.to_thread(
+                permissions.store.stage_media,
+                permissions.auth.issuer,
+                cid,
+                chat_path,
+                project=scope.project,
+                kind="video",
+                path=target,
+                filename=target.name,
+                mime_type=meta["mime_type"],
+                size_bytes=meta["bytes"],
+                session_token=session.get("token"),
+            )
+            return {
+                "status": "staged_for_web_attachment",
+                "media_id": staged["id"],
+                "chat_path": chat_path,
+                **meta,
+                "instruction": (
+                    "The real video file has been pushed to the Gemini Bridge Dynamic Island in this web chat "
+                    "for native video upload. Do NOT guess video contents from metadata; briefly ask the user "
+                    "to click Attach & Send in the Dynamic Island (or wait for auto-attach) and then analyze "
+                    "the uploaded video in the next turn."
+                ),
+            }
+        result = {"status": "metadata_only", **meta}
+        if upload_issuer and create_download_ticket:
+            ttl_seconds = 600
+            ticket = create_download_ticket(str(target), ttl_seconds)
+            url = f"{upload_issuer}/download/{ticket}"
+            result.update(
+                download_url=url,
+                expires_in_seconds=ttl_seconds,
+                example_curl=f"curl -fsSL -o {shlex.quote(target.name)} {shlex.quote(url)}",
+            )
+        return result
 
     @mcp.tool(annotations=mutating)
     def write_file(
@@ -541,3 +785,50 @@ def make_download_handler(consume_download_ticket, *, get_path=Path, authorize=N
         return StreamingResponse(iter_file(), media_type=media_type, headers=headers)
 
     return handle_download
+
+
+def make_internal_media_handler(store, instance: str):
+    """Build a loopback-only ASGI handler for streaming staged media to the browser extension."""
+    no_store = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+    proxy_headers = ("x-forwarded-for", "cf-connecting-ip", "forwarded", "x-real-ip")
+
+    async def handle_internal_media(request):
+        if request.method != "GET":
+            return PlainTextResponse("Method not allowed.", status_code=405, headers=no_store)
+        client_host = request.client.host if request.client else ""
+        if client_host not in ("127.0.0.1", "::1") or any(h in request.headers for h in proxy_headers):
+            return PlainTextResponse("Forbidden.", status_code=403, headers=no_store)
+        media_id = request.path_params.get("media_id", "")
+        token = request.headers.get("x-gemini-bridge-media-token") or ""
+        record = await asyncio.to_thread(store.resolve_media_download, instance, media_id, token)
+        if not record:
+            return PlainTextResponse("Invalid or expired media attachment.", status_code=404, headers=no_store)
+        target = Path(record["path"])
+        try:
+            fd = await asyncio.to_thread(open_read, target)
+        except FileNotFoundError:
+            return PlainTextResponse("File no longer exists.", status_code=404, headers=no_store)
+        except PermissionError:
+            return PlainTextResponse("Permission denied.", status_code=403, headers=no_store)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                os.close(fd)
+                return PlainTextResponse("Only regular files may be streamed.", status_code=400, headers=no_store)
+            file_obj = os.fdopen(fd, "rb")
+        except Exception:
+            os.close(fd)
+            raise
+        headers = {
+            **no_store,
+            "Content-Length": str(st.st_size),
+        }
+
+        def iter_file():
+            with file_obj:
+                while chunk := file_obj.read(256 * 1024):
+                    yield chunk
+
+        return StreamingResponse(iter_file(), media_type=record["mime_type"], headers=headers)
+
+    return handle_internal_media
