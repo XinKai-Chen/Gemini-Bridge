@@ -46,6 +46,7 @@ function normalizeDashboard(raw) {
     service: raw?.service ?? { state: "offline" },
     registry: raw?.registry ?? "unavailable",
     capabilities: raw?.capabilities ?? {},
+    connectionPrefs: raw?.connectionPrefs && typeof raw.connectionPrefs === "object" ? raw.connectionPrefs : null,
     driveRootsAllowed: raw?.driveRootsAllowed,
     driveRootsLocked: raw?.driveRootsLocked === true,
     projects: Array.isArray(raw?.projects) ? raw.projects : [],
@@ -187,8 +188,18 @@ export async function openTailscale() {
 }
 
 export async function startRelayLogin(relayUrl) {
-  if (!IS_DESKTOP) return { ok: false, error: "仅独立桌面伴侣支持此操作" };
+  if (!IS_LIVE) return { ok: false, error: "仅实时连接模式支持此操作" };
   return realApi.startRelayLogin(relayUrl);
+}
+
+export async function saveConnectionPrefs(prefs) {
+  if (!IS_LIVE) return { ok: false, error: "仅实时连接模式支持此操作" };
+  return realApi.saveConnectionPrefs(prefs);
+}
+
+export async function applyConnectionPrefs() {
+  if (!IS_LIVE) return { ok: false, error: "仅实时连接模式支持此操作" };
+  return realApi.applyConnectionPrefs();
 }
 
 export async function openSkillFolder() {

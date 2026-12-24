@@ -2,10 +2,14 @@
 
 import http.client
 import json
+import os
+import signal
 import sqlite3
 import struct
 import subprocess
 import sys
+import time
+from urllib.parse import urlsplit
 
 from . import __version__
 from .control_store import Problem, Store
@@ -40,6 +44,186 @@ def health(directory):
     finally:
         connection.close()
     return None, {}
+
+
+def _public_connection_prefs(directory):
+    """返回脱敏后的连接偏好（绝不向扩展或网页暴露 tunnelToken / relayToken 明文）。"""
+    from .cli import build_connection_command
+    from .desktop_ui import load_desktop_prefs
+
+    prefs = load_desktop_prefs(directory)
+    return {
+        "mode": prefs["mode"],
+        "tunnelProvider": prefs["tunnelProvider"],
+        "origin": prefs["origin"],
+        "port": prefs["port"],
+        "authMode": prefs["authMode"],
+        "relayUrl": prefs["relayUrl"],
+        "hasTunnelToken": bool(prefs["tunnelToken"]),
+        "hasRelayToken": bool(prefs["relayToken"]),
+        "cliCommand": build_connection_command(prefs),
+    }
+
+
+def _validate_http_url(raw, *, allow_empty=True, allow_loopback_http=False):
+    text = str(raw or "").strip()
+    if not text:
+        if allow_empty:
+            return ""
+        raise Problem("invalid_request", "URL is required.")
+    parsed = urlsplit(text)
+    if parsed.scheme == "https" and parsed.netloc:
+        return text.rstrip("/")
+    if allow_loopback_http and parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost"):
+        return text.rstrip("/")
+    raise Problem("invalid_request", "Please enter a valid https:// URL.")
+
+
+def _save_connection_prefs(directory, request):
+    from .desktop_ui import DEFAULT_DESKTOP_PREFS, load_desktop_prefs, save_desktop_prefs
+
+    current = load_desktop_prefs(directory)
+    mode = request.get("mode", current["mode"])
+    if mode not in ("tunnel", "serve"):
+        raise Problem("invalid_request", t("native.invalid_fields", directory=directory))
+    provider = request.get("tunnelProvider", current["tunnelProvider"])
+    if provider not in ("cloudflare", "tailscale", "relay"):
+        raise Problem("invalid_request", t("native.invalid_fields", directory=directory))
+    auth_mode = request.get("authMode", current["authMode"])
+    if auth_mode not in ("oauth", "secret-url"):
+        raise Problem("invalid_request", t("native.invalid_fields", directory=directory))
+    origin = _validate_http_url(
+        request.get("origin", current["origin"]),
+        allow_empty=True,
+        allow_loopback_http=(mode == "serve"),
+    )
+    relay_url_raw = request.get("relayUrl", current["relayUrl"]) or DEFAULT_DESKTOP_PREFS["relayUrl"]
+    relay_url = _validate_http_url(relay_url_raw, allow_empty=False, allow_loopback_http=True)
+    port_raw = request.get("port", current["port"])
+    if port_raw in (None, ""):
+        port = None
+    elif type(port_raw) is int and 1024 <= port_raw <= 65535:
+        port = port_raw
+    elif isinstance(port_raw, str) and port_raw.strip().isdigit() and 1024 <= int(port_raw.strip()) <= 65535:
+        port = int(port_raw.strip())
+    else:
+        raise Problem("invalid_request", t("native.invalid_fields", directory=directory))
+
+    tunnel_token = current["tunnelToken"]
+    if request.get("clearTunnelToken") is True:
+        tunnel_token = ""
+    elif isinstance(request.get("tunnelToken"), str) and request["tunnelToken"].strip():
+        tunnel_token = request["tunnelToken"].strip()
+
+    relay_token = current["relayToken"]
+    if request.get("clearRelayToken") is True:
+        relay_token = ""
+    elif isinstance(request.get("relayToken"), str) and request["relayToken"].strip():
+        relay_token = request["relayToken"].strip()
+
+    save_desktop_prefs(directory, {
+        "mode": mode,
+        "tunnelProvider": provider,
+        "origin": origin,
+        "port": port,
+        "authMode": auth_mode,
+        "relayUrl": relay_url,
+        "tunnelToken": tunnel_token,
+        "relayToken": relay_token,
+    })
+    return _public_connection_prefs(directory)
+
+
+def _start_relay_login_process(directory, relay_url=""):
+    from pathlib import Path
+    from .desktop_ui import DEFAULT_DESKTOP_PREFS, load_desktop_prefs
+
+    saved = load_desktop_prefs(directory)
+    target = _validate_http_url(
+        relay_url or saved.get("relayUrl") or DEFAULT_DESKTOP_PREFS["relayUrl"],
+        allow_empty=False,
+        allow_loopback_http=True,
+    )
+    exe = Path(sys.executable)
+    if sys.platform == "win32" and exe.name.lower() == "python.exe":
+        pythonw = exe.with_name("pythonw.exe")
+        if pythonw.is_file():
+            exe = pythonw
+    cmd = [str(exe), "-m", "gemini_bridge", "relay-login", "--relay-url", target]
+    env = os.environ.copy()
+    if directory is not None:
+        env["GEMINI_BRIDGE_STATE_DIR"] = str(directory)
+    kwargs = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+        "env": env,
+    }
+    if sys.platform == "win32":
+        kwargs["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        subprocess.Popen(cmd, **kwargs)
+    except OSError as exc:
+        raise Problem("unavailable", str(exc)) from exc
+    return {"started": True, "relayUrl": target}
+
+
+def _pid_is_gemini_bridge(pid):
+    if type(pid) is not int or pid <= 1:
+        return False
+    if sys.platform.startswith("linux"):
+        try:
+            cmdline = open(f"/proc/{pid}/cmdline", "rb").read().decode("utf-8", errors="ignore")
+            return "gemini_bridge" in cmdline or "gemini-bridge" in cmdline
+        except OSError:
+            return False
+    return True
+
+
+def _apply_connection_prefs(directory):
+    """在非桌面伴侣环境下按已保存的连接选项重启/拉起本地服务。"""
+    runtime = read_json(directory / "runtime.json", {})
+    old_pid = runtime.get("pid") if isinstance(runtime, dict) else None
+    stopped_old = False
+    if _pid_is_gemini_bridge(old_pid) and sys.platform != "win32":
+        try:
+            os.kill(old_pid, signal.SIGTERM)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(old_pid, 0)
+                except OSError:
+                    stopped_old = True
+                    break
+                time.sleep(0.1)
+        except OSError:
+            pass
+    # 若由 systemd 等外部守护自动拉起，稍作检查避免重复启动端口冲突
+    if stopped_old:
+        time.sleep(0.4)
+        new_rt = read_json(directory / "runtime.json", {})
+        if isinstance(new_rt, dict) and new_rt.get("pid") and new_rt.get("pid") != old_pid:
+            return {
+                "applied": True,
+                "restarted": True,
+                "managedExternally": True,
+                "connectionPrefs": _public_connection_prefs(directory),
+            }
+    launched = _launch_desktop_app(directory)
+    return {
+        "applied": bool(launched.get("launched")),
+        "restarted": stopped_old,
+        "managedExternally": False,
+        "error": launched.get("error"),
+        "connectionPrefs": _public_connection_prefs(directory),
+    }
 
 
 def _drive_roots_status(directory, endpoint=None, *, allowed=None):
@@ -91,6 +275,7 @@ def dashboard(directory, store, instance, service, chat_path=None):
         capabilities["mediaAttach"] = True
     capabilities["uiLanguage"] = True
     capabilities["launchDesktop"] = True
+    capabilities["connectionSettings"] = True
     if sys.platform == "win32":
         from .desktop_ui import SingleInstanceGuard
 
@@ -118,6 +303,7 @@ def dashboard(directory, store, instance, service, chat_path=None):
         **(drive_status or _drive_roots_status(directory)),
         "plugins": plugins,
         "capabilities": capabilities,
+        "connectionPrefs": _public_connection_prefs(directory),
         "uiLanguage": ui_language_payload(directory),
         "ownerNotes": store.list_notes(10) if store else [],
         "progressUpdates": store.list_progress(20) if store else [],
@@ -155,6 +341,9 @@ def dispatch(request, directory=None):
             "session.project": {"cid", "path", "project"},
             "prefs.setLanguage": {"lang"},
             "prefs.setDesktopSecretUrl": {"enabled"},
+            "connection.save": set(),
+            "connection.relayLogin": set(),
+            "connection.apply": set(),
             "notify.send": {"title", "message"},
             "access.setDriveRoots": {"allowed"},
             "desktop.launch": set(),
@@ -183,6 +372,13 @@ def dispatch(request, directory=None):
             fields[op] = {"cursor"}
         if op in ("media.prepare", "media.ack") and "chatPath" in request:
             fields[op].add("chatPath")
+        if op == "connection.save":
+            fields[op] |= set(request) & {
+                "mode", "tunnelProvider", "origin", "port", "authMode", "relayUrl",
+                "tunnelToken", "relayToken", "clearTunnelToken", "clearRelayToken",
+            }
+        if op == "connection.relayLogin" and "relayUrl" in request:
+            fields[op].add("relayUrl")
         if request.keys() != fields[op] | {"v", "op"}:
             return error("invalid_request", t("native.invalid_fields", directory=directory))
         if op == "notify.send":
@@ -228,6 +424,12 @@ def dispatch(request, directory=None):
             except ValueError as exc:
                 return error("invalid_request", str(exc))
             data = {"uiLanguage": ui_language_payload(directory)}
+        elif op == "connection.save":
+            data = _save_connection_prefs(directory, request)
+        elif op == "connection.relayLogin":
+            data = _start_relay_login_process(directory, request.get("relayUrl") or "")
+        elif op == "connection.apply":
+            data = _apply_connection_prefs(directory)
         elif op == "access.setDriveRoots":
             if type(request["allowed"]) is not bool:
                 return error("invalid_request", t("native.invalid_fields", directory=directory))
@@ -345,7 +547,6 @@ def _send_desktop_notification(title, message):
 
 
 def _launch_desktop_app(directory):
-    import os
     from pathlib import Path
 
     exe = Path(sys.executable)
@@ -353,7 +554,10 @@ def _launch_desktop_app(directory):
         pythonw = exe.with_name("pythonw.exe")
         if pythonw.is_file():
             exe = pythonw
-    cmd = [str(exe), "-m", "gemini_bridge", "app", "--mode", "tunnel", "--start-hidden"]
+    if sys.platform == "win32":
+        cmd = [str(exe), "-m", "gemini_bridge", "app", "--mode", "tunnel", "--start-hidden"]
+    else:
+        cmd = [str(exe), "-m", "gemini_bridge", "start"]
     env = os.environ.copy()
     if directory is not None:
         env["GEMINI_BRIDGE_STATE_DIR"] = str(directory)

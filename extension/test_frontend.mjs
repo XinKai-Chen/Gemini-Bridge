@@ -6974,6 +6974,138 @@ function makeDoc(...cards) {
   }
 }
 
+// 浏览器插件（无桌面胶囊，如 Linux）下的连接选项卡片渲染与保存测试
+{
+  const composer = new MockElement("div", { "data-gemini-bridge-composer": "1" });
+  composer._rect = { left: 260, top: 640, width: 760, height: 96, right: 1020, bottom: 736 };
+  const cDoc = makeDoc(composer);
+  globalThis.document = cDoc;
+  globalThis.location = { origin: "https://gemini.google.com", pathname: "/app/conn-settings-test" };
+  globalThis.window = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    location: globalThis.location,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  let savedPayload = null;
+  let relayLoginUrl = null;
+  let appliedCount = 0;
+  let currentPrefs = {
+    mode: "serve",
+    tunnelProvider: "cloudflare",
+    origin: "https://192-220-14-51.sslip.io:8443",
+    port: 47645,
+    authMode: "oauth",
+    relayUrl: "https://relay.gemini-bridge.bar",
+    hasTunnelToken: false,
+    hasRelayToken: false,
+    cliCommand: "gemini-bridge serve --origin https://192-220-14-51.sslip.io:8443",
+  };
+  const overlay = mountGeminiBridgeOverlay({
+    transport: {
+      mode: "extension",
+      browserKind: "firefox",
+      getDashboard: async () => ({
+        service: { state: "ready", origin: "https://192-220-14-51.sslip.io:8443" },
+        enforcement: "active",
+        registry: "ready",
+        capabilities: {
+          command: true,
+          workspaceAdd: true,
+          connectionSettings: true,
+          desktopDrawer: false,
+        },
+        connectionPrefs: currentPrefs,
+        connections: [{ id: "conn_1", label: "Gemini · 12345678" }],
+        projects: [{ id: "demo", path: "/tmp/demo", isDefault: true, tasks: [] }],
+        plugins: [],
+        policies: [
+          {
+            projectId: "demo",
+            revision: 1,
+            policy: { connectionId: "conn_1", read: "allow", write: "ask", delete: "deny", push: "deny", power: "deny", command: "ask", commandAllowPrefixes: [], tasks: {}, plugins: {} },
+          },
+        ],
+        pendingCount: 0,
+        activeCalls: [],
+        lastToolCall: null,
+        ownerNotes: [],
+        progressUpdates: [],
+        chatSessions: [],
+      }),
+      listApprovals: async () => ({ items: [] }),
+      listActivity: async () => ({ items: [], nextCursor: null }),
+      saveConnectionPrefs: async (payload) => {
+        savedPayload = payload;
+        currentPrefs = {
+          ...currentPrefs,
+          ...payload,
+          hasRelayToken: Boolean(payload.relayToken || currentPrefs.hasRelayToken),
+          cliCommand: "gemini-bridge tunnel --tunnel-provider relay",
+        };
+        return currentPrefs;
+      },
+      startRelayLogin: async (url) => {
+        relayLoginUrl = url;
+        return { started: true, relayUrl: url };
+      },
+      applyConnectionPrefs: async () => {
+        appliedCount += 1;
+        return { applied: true, restarted: true, managedExternally: false, connectionPrefs: currentPrefs };
+      },
+    },
+    pollMs: 60000,
+    shadowMode: "open",
+  });
+  await new Promise((r) => setTimeout(r, 40));
+
+  // 打开设置 -> 更多设置，应能看到连接选项卡片
+  const bottomShadow = cDoc.querySelector('[data-gemini-bridge-host="bottom"]')?. _shadow;
+  const topShadow = cDoc.querySelector('[data-gemini-bridge-host="top"]')?. _shadow;
+  assert.ok(bottomShadow && topShadow, "应成功挂载灵动岛 Shadow DOM");
+  const settingsBtn = bottomShadow.querySelector('[data-action="open-settings"]');
+  assert.ok(settingsBtn, "应存在打开设置按钮");
+  settingsBtn.click();
+  const moreBtn = [...topShadow.querySelectorAll("button")].find((b) =>
+    (b.textContent || "").includes("更多设置") || (b.textContent || "").includes("More settings")
+  );
+  assert.ok(moreBtn, "设置抽屉应存在更多设置按钮");
+  moreBtn.click();
+
+  let connCard = topShadow.querySelector('[data-section="connection-settings"]');
+  assert.ok(connCard, "无桌面胶囊的浏览器扩展应在更多设置里展示连接选项卡片");
+
+  // 切换到 tunnel + relay
+  const modeSel = connCard.querySelector('[data-field="conn-mode"]');
+  modeSel.value = "tunnel";
+  modeSel.dispatchEvent({ type: "change" });
+  connCard = topShadow.querySelector('[data-section="connection-settings"]');
+  const provSel = connCard.querySelector('[data-field="conn-provider"]');
+  provSel.value = "relay";
+  provSel.dispatchEvent({ type: "change" });
+  connCard = topShadow.querySelector('[data-section="connection-settings"]');
+
+  // 点「获取」应触发 startRelayLogin
+  const getRelayBtn = connCard.querySelector('[data-action="conn-relay-login"]');
+  assert.ok(getRelayBtn, "切到固定中转后应展示获取按钮");
+  getRelayBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(relayLoginUrl, "https://relay.gemini-bridge.bar", "获取按钮应调用 startRelayLogin");
+
+  // 点「保存并重启服务」应调用 saveConnectionPrefs + applyConnectionPrefs
+  const applyBtn = connCard.querySelector('[data-action="conn-apply"]');
+  assert.ok(applyBtn, "应展示保存并重启服务按钮");
+  applyBtn.click();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(savedPayload?.mode, "tunnel");
+  assert.equal(savedPayload?.tunnelProvider, "relay");
+  assert.equal(appliedCount, 1);
+
+  overlay.destroy();
+}
+
 await import("./test_notifications.mjs");
 
-console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + bidirectional shuttle & reload handoff + workspaceAdd/remove 0/1/many & overview & legacy fallback + connector one-click activation + auto-consent always-allow & path reveal + owner_notes + session_modes + session_projects + repo_update + activation_persistence + approved_status_meta + i18n_parity + file_cards_v1 + issue22_mention_filter + auto_all_skip_decouple + audit_p0_p1_p2_regressions + pair_connected_apps_guide + connector_readd_mcp_guide + context_invalidated_reload_prompt + bg_completion_notify + drive_roots_switch + progress_updates)");
+console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + bidirectional shuttle & reload handoff + workspaceAdd/remove 0/1/many & overview & legacy fallback + connector one-click activation + auto-consent always-allow & path reveal + owner_notes + session_modes + session_projects + repo_update + activation_persistence + approved_status_meta + i18n_parity + file_cards_v1 + issue22_mention_filter + auto_all_skip_decouple + audit_p0_p1_p2_regressions + pair_connected_apps_guide + connector_readd_mcp_guide + context_invalidated_reload_prompt + bg_completion_notify + drive_roots_switch + progress_updates + browser_connection_settings)");

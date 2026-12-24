@@ -493,3 +493,123 @@ class ToolbarTest(TestCase):
         )
         self.assertEqual(dll.dwmapi.DwmSetWindowAttribute.restype, ctypes.c_long)
         dll.dwmapi.DwmSetWindowAttribute.assert_called_once()
+
+    def test_initialize_window_disables_system_backdrop_and_detaches_theme_handler(self):
+        import ctypes
+        from gemini_bridge.desktop_toolbar import (
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            DWMSBT_NONE,
+        )
+
+        class _Event:
+            def __init__(self):
+                self.removed = []
+
+            def __isub__(self, handler):
+                self.removed.append(handler)
+                return self
+
+        form = Mock()
+        handler = Mock()
+        form.on_system_theme_changed = handler
+        form.Handle.ToInt64.return_value = 123
+        form.webview.Handle.ToInt64.return_value = 456
+        form.webview.DefaultBackgroundColor = SimpleNamespace(A=0)
+        self.host.window = SimpleNamespace(native=form)
+
+        events = _Event()
+        win32_mod = SimpleNamespace(
+            SystemEvents=SimpleNamespace(UserPreferenceChanged=events)
+        )
+        gui = Mock()
+        gui.GetWindowLong.return_value = 0
+        captured = {}
+
+        def fake_dwm_set(hwnd, attr, value_ptr, size):
+            captured["hwnd"] = hwnd.value
+            captured["attr"] = attr
+            captured["value"] = ctypes.cast(
+                value_ptr, ctypes.POINTER(ctypes.c_int)
+            ).contents.value
+            captured["size"] = size
+            return 0
+
+        dll = Mock()
+        dll.dwmapi.DwmExtendFrameIntoClientArea.return_value = 0
+        dll.dwmapi.DwmSetWindowAttribute.side_effect = fake_dwm_set
+        dll.gdi32.CreateRectRgn.side_effect = [999, 1000]
+        dll.user32.SetWindowRgn.return_value = 1
+        drawing = Mock()
+        drawing.Color.Transparent = SimpleNamespace(A=0)
+        drawing.Color.Black = "black"
+
+        with (
+            patch(
+                "gemini_bridge.desktop_toolbar.dwm_transparency_available",
+                return_value=True,
+            ),
+            patch.dict(
+                "sys.modules",
+                {
+                    "Microsoft.Win32": win32_mod,
+                    "System.Drawing": drawing,
+                    "System.Windows.Forms": MagicMock(),
+                    "win32gui": gui,
+                    "win32con": self._win32_con(),
+                },
+            ),
+            patch("ctypes.windll", dll, create=True),
+        ):
+            self.host.initialize_window()
+
+        self.assertTrue(self.host.ready)
+        self.assertFalse(self.host.failed)
+        self.assertEqual(events.removed, [handler])
+        self.assertEqual(
+            dll.dwmapi.DwmSetWindowAttribute.argtypes,
+            (ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint),
+        )
+        self.assertEqual(dll.dwmapi.DwmSetWindowAttribute.restype, ctypes.c_long)
+        self.assertEqual(captured["hwnd"], 123)
+        self.assertEqual(captured["attr"], DWMWA_SYSTEMBACKDROP_TYPE)
+        self.assertEqual(captured["value"], DWMSBT_NONE)
+        self.assertEqual(captured["size"], ctypes.sizeof(ctypes.c_int))
+
+    def test_disable_system_backdrop_ignores_oserror_and_reapplies_on_show(self):
+        from gemini_bridge.desktop_toolbar import _disable_system_backdrop
+
+        dll_err = Mock()
+        dll_err.dwmapi.DwmSetWindowAttribute.side_effect = OSError("not supported")
+        with patch("ctypes.windll", dll_err, create=True):
+            _disable_system_backdrop(123)
+
+        form = Mock(Visible=False)
+        form.webview = Mock()
+        self.host.ready = True
+        self.host.hwnd = 123
+        self.host.clip_box = (0, 0, 0, 0)
+        self.host.window = SimpleNamespace(native=form)
+        self.host.pointer_timer = Mock()
+        self.host._pointer = Mock()
+        gui = Mock()
+        gui.GetWindowLong.return_value = 0
+        dll = Mock()
+        dll.dwmapi.DwmSetWindowAttribute.return_value = 0
+        dll.gdi32.CreateRectRgn.return_value = 999
+        dll.user32.SetWindowRgn.return_value = 1
+        with (
+            patch.dict(
+                "sys.modules",
+                {
+                    "System": SimpleNamespace(Action=lambda fn: fn),
+                    "win32gui": gui,
+                    "win32con": self._win32_con(),
+                },
+            ),
+            patch("ctypes.windll", dll, create=True),
+        ):
+            self.host._send((0, 0, 1200, 800), {"reset": False})
+            form.BeginInvoke.call_args.args[0]()
+
+        dll.dwmapi.DwmSetWindowAttribute.assert_called_once()
+        form.Show.assert_called_once()

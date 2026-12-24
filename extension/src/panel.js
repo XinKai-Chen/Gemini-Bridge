@@ -17,6 +17,8 @@ import {
   openSkillFolder,
   openTailscale,
   startRelayLogin,
+  saveConnectionPrefs,
+  applyConnectionPrefs,
   pickFolderAndAdd,
   removeWorkspace,
   restartDesktopService,
@@ -908,12 +910,54 @@ function readDesktopFormConfig() {
   };
 }
 
+function hasBrowserConnectionSettings() {
+  return Boolean(
+    !IS_DESKTOP &&
+    state.dashboard?.capabilities?.connectionSettings &&
+    !state.dashboard?.capabilities?.desktopDrawer
+  );
+}
+
+function syncDesktopFormFromConnectionPrefs(prefs, force = false) {
+  if (!prefs) return;
+  if (state.desktopFormInitialized && state.desktopFormDirty && !force) return;
+  state.desktopForm = {
+    mode: prefs.mode === "serve" ? "serve" : "tunnel",
+    authMode: prefs.authMode === "secret-url" ? "secret-url" : "oauth",
+    origin: prefs.origin || "",
+    tunnelToken: "",
+    tunnelProvider: ["tailscale", "relay"].includes(prefs.tunnelProvider) ? prefs.tunnelProvider : "cloudflare",
+    relayUrl: prefs.relayUrl || "https://relay.gemini-bridge.bar",
+    relayToken: "",
+    port: prefs.port ? String(prefs.port) : "",
+  };
+  state.desktopFormInitialized = true;
+  state.desktopFormDirty = false;
+  const originEl = $("desktop-origin-input");
+  const tokenEl = $("desktop-token-input");
+  const relayUrlEl = $("desktop-relay-url");
+  const relayTokenEl = $("desktop-relay-token");
+  const portEl = $("desktop-port-input");
+  if (originEl && document.activeElement !== originEl) originEl.value = state.desktopForm.origin;
+  if (tokenEl && document.activeElement !== tokenEl) {
+    tokenEl.value = "";
+    tokenEl.placeholder = prefs.hasTunnelToken ? t("overlay.connTokenSaved") : t("desktop.tokenPlaceholder");
+  }
+  if (relayUrlEl && document.activeElement !== relayUrlEl) relayUrlEl.value = state.desktopForm.relayUrl;
+  if (relayTokenEl && document.activeElement !== relayTokenEl) {
+    relayTokenEl.value = "";
+    relayTokenEl.placeholder = prefs.hasRelayToken ? t("overlay.connRelayTokenSaved") : t("overlay.connRelayTokenEmpty");
+  }
+  if (portEl && document.activeElement !== portEl) portEl.value = state.desktopForm.port;
+}
+
 function renderDesktopBar() {
   const bar = $("desktop-bar");
   const pinBtn = $("pin-toggle");
   const tunnelWarnEl = $("desktop-tunnel-warning");
   if (!bar) return;
-  if (!IS_DESKTOP) {
+  const browserConnMode = hasBrowserConnectionSettings();
+  if (!IS_DESKTOP && !browserConnMode) {
     bar.hidden = true;
     if (pinBtn) pinBtn.hidden = true;
     if (tunnelWarnEl) {
@@ -923,12 +967,33 @@ function renderDesktopBar() {
     return;
   }
   bar.hidden = false;
-  if (pinBtn) {
-    pinBtn.hidden = false;
-    pinBtn.setAttribute("aria-pressed", String(Boolean(state.alwaysOnTop)));
-    pinBtn.title = state.alwaysOnTop ? t("desktop.pinOnTitle") : t("desktop.pinOffTitle");
+  if (browserConnMode) {
+    syncDesktopFormFromConnectionPrefs(state.dashboard?.connectionPrefs, false);
   }
-  const info = state.desktopInfo;
+  if (pinBtn) {
+    pinBtn.hidden = !IS_DESKTOP;
+    if (IS_DESKTOP) {
+      pinBtn.setAttribute("aria-pressed", String(Boolean(state.alwaysOnTop)));
+      pinBtn.title = state.alwaysOnTop ? t("desktop.pinOnTitle") : t("desktop.pinOffTitle");
+    }
+  }
+  const followLabel = $("desktop-follow")?.closest?.("label");
+  if (followLabel) followLabel.hidden = !IS_DESKTOP;
+  const closeWinBtn = $("desktop-close");
+  if (closeWinBtn) closeWinBtn.hidden = !IS_DESKTOP;
+  const addFolderBtn = $("desktop-add-folder");
+  if (addFolderBtn) addFolderBtn.hidden = !IS_DESKTOP;
+  const info = IS_DESKTOP
+    ? state.desktopInfo
+    : {
+        canControlService: true,
+        lifecycle: state.dashboard?.service?.state === "ready" ? "running" : "stopped",
+        mode: state.dashboard?.connectionPrefs?.mode || state.desktopForm.mode,
+        authMode: state.dashboard?.connectionPrefs?.authMode || state.desktopForm.authMode,
+        mcpEndpoint: state.dashboard?.service?.origin
+          ? state.dashboard.service.origin.replace(/\/$/, "") + "/mcp"
+          : "",
+      };
   const diagnostics = $("desktop-diagnostics");
   if (diagnostics) {
     diagnostics.hidden = !Array.isArray(info?.diagnostics);
@@ -1008,7 +1073,7 @@ function renderDesktopBar() {
     compatCheck.checked = state.desktopForm.authMode === "secret-url";
   }
   if (rotateBtn) {
-    rotateBtn.hidden = !isCompatSelected && activeAuth !== "secret-url";
+    rotateBtn.hidden = !IS_DESKTOP || (!isCompatSelected && activeAuth !== "secret-url");
     rotateBtn.disabled = state.desktopServiceBusy;
   }
   if (compatNote) {
@@ -1036,7 +1101,10 @@ function renderDesktopBar() {
   if (startBtn && stopSvcBtn) {
     startBtn.disabled = state.desktopServiceBusy || lifecycle === "starting" || lifecycle === "stopping";
     stopSvcBtn.disabled = state.desktopServiceBusy || lifecycle === "stopping";
-    if (lifecycle === "running") {
+    if (!IS_DESKTOP) {
+      startBtn.textContent = state.desktopFormDirty ? t("overlay.connApplyBtn") : t("overlay.connSaveBtn");
+      stopSvcBtn.hidden = true;
+    } else if (lifecycle === "running") {
       startBtn.textContent = state.desktopFormDirty ? t("desktop.applyAndRestart") : t("desktop.restart");
       stopSvcBtn.hidden = false;
     } else if (lifecycle === "starting") {
@@ -1084,7 +1152,7 @@ function renderDesktopBar() {
     quickCopyBtn.hidden = !collapsed || !hasValidEndpoint;
   }
   if (pairForm) {
-    pairForm.hidden = isCompatSelected;
+    pairForm.hidden = !IS_DESKTOP || isCompatSelected;
   }
   const pendingLinks = !isCompatSelected && activeAuth === "oauth" ? Number(info?.pendingLinks ?? 0) : 0;
   if (pendingBadgeEl) {
@@ -1535,6 +1603,24 @@ function setupServiceControls(refreshService = refreshAll) {
     renderDesktopBar();
     try {
       const cfg = readDesktopFormConfig();
+      if (!IS_DESKTOP) {
+        const payload = {
+          mode: cfg.mode,
+          tunnelProvider: cfg.tunnelProvider,
+          authMode: cfg.authMode,
+          origin: cfg.origin,
+          port: cfg.port,
+          relayUrl: cfg.relayUrl || "https://relay.gemini-bridge.bar",
+        };
+        if (cfg.tunnelToken) payload.tunnelToken = cfg.tunnelToken;
+        if (cfg.relayToken) payload.relayToken = cfg.relayToken;
+        await saveConnectionPrefs(payload);
+        const applied = await applyConnectionPrefs();
+        state.desktopFormDirty = false;
+        showToast(applied?.managedExternally ? t("overlay.connAppliedExternal") : t("overlay.connApplied"));
+        await refreshDashboard(true);
+        return;
+      }
       const isRunning = state.desktopInfo?.lifecycle === "running" || state.desktopInfo?.lifecycle === "starting";
       const res = isRunning ? await restartDesktopService(cfg) : await startDesktopService(cfg);
       if (res?.ok) {

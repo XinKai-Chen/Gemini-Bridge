@@ -10186,6 +10186,9 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     });
     retryBtn.addEventListener("click", () => refreshAll(true, false));
 
+    const connCard = renderConnectionSettingsCard(dash);
+    if (connCard) wrap.append(connCard);
+
     wrap.append(
       el("div", { class: "gb-setup-foot" }, [
         el("span", {
@@ -10196,6 +10199,315 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       ])
     );
     return wrap;
+  }
+
+  function renderConnectionSettingsCard(dash) {
+    if (
+      desktop ||
+      transport.managed ||
+      dash?.capabilities?.desktopDrawer ||
+      !dash?.capabilities?.connectionSettings ||
+      typeof transport.saveConnectionPrefs !== "function"
+    ) {
+      return null;
+    }
+    const prefs = dash?.connectionPrefs && typeof dash.connectionPrefs === "object" ? dash.connectionPrefs : null;
+    if (!prefs) return null;
+
+    if (!state.connForm || !state.connFormDirty) {
+      state.connForm = {
+        mode: prefs.mode === "serve" ? "serve" : "tunnel",
+        tunnelProvider: ["cloudflare", "relay", "tailscale"].includes(prefs.tunnelProvider)
+          ? prefs.tunnelProvider
+          : "cloudflare",
+        origin: prefs.origin || "",
+        port: prefs.port ? String(prefs.port) : "",
+        authMode: prefs.authMode === "secret-url" ? "secret-url" : "oauth",
+        relayUrl: prefs.relayUrl || "https://relay.gemini-bridge.bar",
+        relayToken: "",
+        tunnelToken: "",
+      };
+    }
+    const form = state.connForm;
+    const busy = Boolean(state.connFormSaving);
+    const isTunnel = form.mode === "tunnel";
+    const isRelay = isTunnel && form.tunnelProvider === "relay";
+    const isTailscale = isTunnel && form.tunnelProvider === "tailscale";
+
+    const fieldRow = (labelText, control) =>
+      el("div", { style: "display:flex;flex-direction:column;gap:4px;margin-top:8px;" }, [
+        el("div", { style: "font-size:11.5px;color:var(--ink-muted);", text: labelText }),
+        control,
+      ]);
+
+    const modeSel = el("select", {
+      class: "gb-select",
+      "data-field": "conn-mode",
+      "aria-label": tr("overlay.connModeLabel"),
+      disabled: busy,
+    }, [
+      el("option", { value: "tunnel", text: tr("overlay.connModeTunnel") }),
+      el("option", { value: "serve", text: tr("overlay.connModeServe") }),
+    ]);
+    modeSel.value = form.mode;
+    modeSel.addEventListener("change", () => {
+      form.mode = modeSel.value === "serve" ? "serve" : "tunnel";
+      state.connFormDirty = true;
+      renderTop();
+    });
+
+    const boxChildren = [
+      el("h4", { class: "gb-box-title", text: tr("overlay.connSettingsTitle") }),
+      el("div", { class: "gb-setup-intro", text: tr("overlay.connSettingsHint") }),
+      fieldRow(tr("overlay.connModeLabel"), modeSel),
+    ];
+
+    if (isTunnel) {
+      const provSel = el("select", {
+        class: "gb-select",
+        "data-field": "conn-provider",
+        "aria-label": tr("overlay.connProviderLabel"),
+        disabled: busy,
+      }, [
+        el("option", { value: "cloudflare", text: "Cloudflare" }),
+        el("option", { value: "relay", text: tr("desktop.relayProvider") }),
+        el("option", { value: "tailscale", text: "Tailscale Funnel" }),
+      ]);
+      provSel.value = form.tunnelProvider;
+      provSel.addEventListener("change", () => {
+        form.tunnelProvider = provSel.value;
+        state.connFormDirty = true;
+        renderTop();
+      });
+      boxChildren.push(fieldRow(tr("overlay.connProviderLabel"), provSel));
+    }
+
+    if (isRelay) {
+      const relayUrlInput = el("input", {
+        type: "text",
+        class: "gb-ws-input",
+        value: form.relayUrl,
+        placeholder: "https://relay.gemini-bridge.bar",
+        "aria-label": tr("overlay.connRelayUrlLabel"),
+        "data-field": "conn-relay-url",
+        disabled: busy,
+      });
+      relayUrlInput.addEventListener("input", () => {
+        form.relayUrl = relayUrlInput.value;
+        state.connFormDirty = true;
+      });
+      const relayLoginBtn = el("button", {
+        type: "button",
+        class: "gb-btn-primary",
+        "data-action": "conn-relay-login",
+        disabled: busy || typeof transport.startRelayLogin !== "function",
+        text: tr("overlay.connRelayGet"),
+      });
+      relayLoginBtn.addEventListener("click", async () => {
+        const target = (form.relayUrl || "").trim() || "https://relay.gemini-bridge.bar";
+        relayLoginBtn.disabled = true;
+        try {
+          await transport.startRelayLogin(target);
+          showToast(tr("overlay.connRelayLoginOpened"), "ok");
+        } catch (err) {
+          showToast(err?.message || String(err), "error");
+        } finally {
+          relayLoginBtn.disabled = false;
+        }
+      });
+      boxChildren.push(
+        fieldRow(
+          tr("overlay.connRelayUrlLabel"),
+          el("div", { class: "gb-connector-inline-form" }, [relayUrlInput, relayLoginBtn])
+        )
+      );
+
+      const relayTokenInput = el("input", {
+        type: "password",
+        class: "gb-ws-input",
+        value: form.relayToken,
+        placeholder: prefs.hasRelayToken ? tr("overlay.connRelayTokenSaved") : tr("overlay.connRelayTokenEmpty"),
+        "aria-label": tr("overlay.connRelayTokenLabel"),
+        "data-field": "conn-relay-token",
+        disabled: busy,
+      });
+      relayTokenInput.addEventListener("input", () => {
+        form.relayToken = relayTokenInput.value;
+        state.connFormDirty = true;
+      });
+      boxChildren.push(fieldRow(tr("overlay.connRelayTokenLabel"), relayTokenInput));
+    } else if (!isTailscale) {
+      const originInput = el("input", {
+        type: "text",
+        class: "gb-ws-input",
+        value: form.origin,
+        placeholder: tr("desktop.originPlaceholder"),
+        "aria-label": tr("overlay.connOriginLabel"),
+        "data-field": "conn-origin",
+        disabled: busy,
+      });
+      originInput.addEventListener("input", () => {
+        form.origin = originInput.value;
+        state.connFormDirty = true;
+      });
+      boxChildren.push(fieldRow(tr("overlay.connOriginLabel"), originInput));
+
+      if (isTunnel) {
+        const tokenInput = el("input", {
+          type: "password",
+          class: "gb-ws-input",
+          value: form.tunnelToken,
+          placeholder: prefs.hasTunnelToken ? tr("overlay.connTokenSaved") : tr("desktop.tokenPlaceholder"),
+          "aria-label": tr("overlay.connTunnelTokenLabel"),
+          "data-field": "conn-tunnel-token",
+          disabled: busy,
+        });
+        tokenInput.addEventListener("input", () => {
+          form.tunnelToken = tokenInput.value;
+          state.connFormDirty = true;
+        });
+        boxChildren.push(fieldRow(tr("overlay.connTunnelTokenLabel"), tokenInput));
+      }
+    }
+
+    const portInput = el("input", {
+      type: "text",
+      class: "gb-ws-input",
+      value: form.port,
+      placeholder: tr("desktop.portPlaceholder"),
+      "aria-label": tr("overlay.connPortLabel"),
+      "data-field": "conn-port",
+      disabled: busy,
+    });
+    portInput.addEventListener("input", () => {
+      form.port = portInput.value;
+      state.connFormDirty = true;
+    });
+    boxChildren.push(fieldRow(tr("overlay.connPortLabel"), portInput));
+
+    const authSel = el("select", {
+      class: "gb-select",
+      "data-field": "conn-auth",
+      "aria-label": tr("overlay.connAuthLabel"),
+      disabled: busy,
+    }, [
+      el("option", { value: "oauth", text: tr("overlay.connAuthOAuth") }),
+      el("option", { value: "secret-url", text: tr("overlay.connAuthSecret") }),
+    ]);
+    authSel.value = form.authMode;
+    authSel.addEventListener("change", () => {
+      form.authMode = authSel.value === "secret-url" ? "secret-url" : "oauth";
+      state.connFormDirty = true;
+    });
+    boxChildren.push(fieldRow(tr("overlay.connAuthLabel"), authSel));
+
+    const buildPayload = () => {
+      const portText = String(form.port || "").trim();
+      let port = null;
+      if (portText) {
+        const parsed = Number.parseInt(portText, 10);
+        if (!Number.isFinite(parsed) || parsed < 1024 || parsed > 65535) {
+          throw new Error(tr("overlay.connPortInvalid"));
+        }
+        port = parsed;
+      }
+      const payload = {
+        mode: form.mode,
+        tunnelProvider: form.tunnelProvider,
+        origin: String(form.origin || "").trim(),
+        port,
+        authMode: form.authMode,
+        relayUrl: String(form.relayUrl || "").trim() || "https://relay.gemini-bridge.bar",
+      };
+      if (String(form.relayToken || "").trim()) payload.relayToken = String(form.relayToken).trim();
+      if (String(form.tunnelToken || "").trim()) payload.tunnelToken = String(form.tunnelToken).trim();
+      return payload;
+    };
+
+    const submitConnectionPrefs = async (alsoApply) => {
+      if (state.connFormSaving) return;
+      let payload;
+      try {
+        payload = buildPayload();
+      } catch (err) {
+        showToast(err?.message || String(err), "error");
+        return;
+      }
+      state.connFormSaving = true;
+      renderTop();
+      try {
+        const saved = await transport.saveConnectionPrefs(payload);
+        if (saved && dash) dash.connectionPrefs = saved;
+        state.connFormDirty = false;
+        if (state.connForm) {
+          state.connForm.relayToken = "";
+          state.connForm.tunnelToken = "";
+        }
+        if (alsoApply && typeof transport.applyConnectionPrefs === "function") {
+          const applied = await transport.applyConnectionPrefs();
+          if (applied?.managedExternally) {
+            showToast(tr("overlay.connAppliedExternal"), "ok");
+          } else {
+            showToast(tr("overlay.connApplied"), "ok");
+          }
+        } else {
+          showToast(tr("overlay.connSaved"), "ok");
+        }
+        await refreshAll(true, false);
+      } catch (err) {
+        showToast(err?.message || String(err), "error");
+      } finally {
+        state.connFormSaving = false;
+        renderTop();
+      }
+    };
+
+    const saveBtn = el("button", {
+      type: "button",
+      class: "gb-btn-ghost",
+      "data-action": "conn-save",
+      disabled: busy,
+      text: busy ? tr("overlay.saving") : tr("overlay.connSaveBtn"),
+    });
+    saveBtn.addEventListener("click", () => submitConnectionPrefs(false));
+
+    const actions = [saveBtn];
+    if (typeof transport.applyConnectionPrefs === "function") {
+      const applyBtn = el("button", {
+        type: "button",
+        class: "gb-btn-primary",
+        "data-action": "conn-apply",
+        disabled: busy,
+        text: tr("overlay.connApplyBtn"),
+      });
+      applyBtn.addEventListener("click", () => submitConnectionPrefs(true));
+      actions.push(applyBtn);
+    }
+    boxChildren.push(el("div", { class: "gb-apr-actions", style: "margin-top:10px;" }, actions));
+
+    if (prefs.cliCommand) {
+      const copyCmdBtn = el("button", { type: "button", class: "gb-copy-btn", text: tr("overlay.copy") });
+      copyCmdBtn.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(prefs.cliCommand);
+          copyCmdBtn.textContent = tr("overlay.copied");
+          setTimeout(() => { copyCmdBtn.textContent = tr("overlay.copy"); }, 1500);
+        } catch {
+          showToast(tr("overlay.copyManual"), "error");
+        }
+      });
+      boxChildren.push(
+        el("div", { style: "margin-top:10px;" }, [
+          el("div", { style: "font-size:11px;color:var(--ink-muted);margin-bottom:4px;", text: tr("overlay.connCliLabel") }),
+          el("div", { class: "gb-setup-cmd-row" }, [
+            el("code", { class: "gb-setup-cmd", text: prefs.cliCommand }),
+            el("div", { class: "gb-setup-actions" }, [copyCmdBtn]),
+          ]),
+        ])
+      );
+    }
+
+    return el("div", { class: "gb-box", "data-section": "connection-settings" }, boxChildren);
   }
 
   function desktopLinkSettings(dash) {
@@ -11156,7 +11468,8 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         }
       }
       if (!transport.managed && (state.moreSettingsOpen || !dash.projects?.length || !svcReady)) {
-        body.append(desktopLinkSettings(dash));
+        const connCard = renderConnectionSettingsCard(dash);
+        body.append(connCard || desktopLinkSettings(dash));
       }
       body.append(renderVersionFooterNode());
     } else if (isNotes) {

@@ -310,22 +310,31 @@ def _health_ready(base, *, local=False):
     # Never send the private MCP path, owner nonce or a real tool request.
     import httpx
 
-    try:
-        with httpx.stream("GET", base + "/healthz", timeout=5 if local else 12, trust_env=not local,
-                          follow_redirects=False, headers={"Cache-Control": "no-cache"}) as response:
-            if response.status_code != 200:
-                return False
-            body = bytearray()
-            for chunk in response.iter_bytes():
-                body.extend(chunk)
-                if len(body) > 16:
+    def _probe(trust_env):
+        try:
+            with httpx.stream("GET", base + "/healthz", timeout=5 if local else 12, trust_env=trust_env,
+                              follow_redirects=False, headers={"Cache-Control": "no-cache"}) as response:
+                if response.status_code != 200:
                     return False
-            return body.strip() == b"ready"
-    except (httpx.HTTPError, OSError, ValueError):
-        return False
+                body = bytearray()
+                for chunk in response.iter_bytes():
+                    body.extend(chunk)
+                    if len(body) > 16:
+                        return False
+                return body.strip() == b"ready"
+        except (httpx.HTTPError, OSError, ValueError):
+            return False
+
+    if local:
+        return _probe(False)
+    if _probe(True):
+        return True
+    # System proxies can stall or drop Cloudflare probes even when the tunnel is healthy;
+    # re-verify once via a direct connection before counting a failure.
+    return _probe(False)
 
 
-def _monitor_tunnel(done, origin, port, report, *, initial_delay=5):
+def _monitor_tunnel(done, origin, port, report, *, initial_delay=5, max_failures=3):
     failures = 0
     delay = initial_delay
     while not done.wait(delay):
@@ -341,7 +350,7 @@ def _monitor_tunnel(done, origin, port, report, *, initial_delay=5):
         if done.is_set():
             return
         report(failures)
-        if failures >= 3:
+        if failures >= max_failures:
             return
 
 
@@ -591,8 +600,18 @@ class ServiceController:
         provider = args.tunnel_provider or os.environ.get("GEMINI_BRIDGE_TUNNEL_PROVIDER") or "cloudflare"
         tailscale = provider == "tailscale"
         relay = provider == "relay"
-        relay_url = getattr(args, "relay_url", None) or os.environ.get("GEMINI_BRIDGE_RELAY_URL") or ""
-        relay_token = getattr(args, "relay_token", None) or os.environ.get("GEMINI_BRIDGE_RELAY_TOKEN") or ""
+        saved_prefs = load_desktop_prefs(self.directory) if relay else None
+        relay_url = (
+            getattr(args, "relay_url", None)
+            or os.environ.get("GEMINI_BRIDGE_RELAY_URL")
+            or (saved_prefs.get("relayUrl") if saved_prefs else "")
+            or DEFAULT_DESKTOP_PREFS["relayUrl"]
+        )
+        relay_token = (
+            getattr(args, "relay_token", None)
+            or os.environ.get("GEMINI_BRIDGE_RELAY_TOKEN")
+            or (saved_prefs.get("relayToken") if saved_prefs else "")
+        )
         if tailscale or relay:
             token = fixed = ""
         quick = not tailscale and not relay and not token
@@ -645,18 +664,22 @@ class ServiceController:
         def provision(service):
             while not stop.is_set():
                 if quick and cooldown.until > time.time():
-                    self._retry_until = cooldown.until
-                    warn_retry("limited", cooldown.until)
+                    with self._lock:
+                        warn_retry("limited", cooldown.until)
+                        self._retry_until = cooldown.until
                     if stop.wait(min(30, max(0, cooldown.until - time.time()))):
                         return
                     continue
                 if stop.wait(max(0, retry_at - time.time())):
                     return
-                self._retry_until = 0
-                self._health_warning = t("desktop.tailscale_starting" if tailscale else "desktop.tunnel_reconnecting",
-                                         directory=self.directory)
+                with self._lock:
+                    self._retry_until = 0
+                    self._health_warning = t("desktop.tailscale_starting" if tailscale else "desktop.tunnel_reconnecting",
+                                             directory=self.directory)
                 try:
                     if relay:
+                        if not relay_token:
+                            raise ValueError("Relay token is required. Run `gemini-bridge relay-login` or pass --relay-token.")
                         from .relay_client import start_relay_tunnel
 
                         url, proc = start_relay_tunnel(relay_url, relay_token, key[0], stop_event=stop)
@@ -694,6 +717,8 @@ class ServiceController:
             first_endpoint = first_endpoint or digest
             done, failed = threading.Event(), threading.Event()
 
+            failure_threshold = 5 if token else 3
+
             def report(failures):
                 nonlocal delay
                 with self._lock:
@@ -701,7 +726,7 @@ class ServiceController:
                         return
                     if failures:
                         self._health_warning = t("desktop.tunnel_unreachable", directory=self.directory)
-                        if failures >= 3:
+                        if failures >= failure_threshold:
                             failed.set()
                         return
                     delay = RETRY_DELAY
@@ -714,7 +739,7 @@ class ServiceController:
                     if not console:
                         self._record_endpoint(digest, first_endpoint)
 
-            monitor_kwargs = {"initial_delay": 12} if token else {}
+            monitor_kwargs = {"initial_delay": 12, "max_failures": failure_threshold} if token else {}
             threading.Thread(
                 target=_monitor_tunnel,
                 daemon=True,

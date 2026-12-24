@@ -7,7 +7,7 @@ name = "gemini-bridge-godot"
 version = "0.1.0"
 description = "Optional Godot game playback, recording and read-only inspection for Gemini Bridge"
 requires-python = ">=3.11"
-dependencies = ["gemini-bridge>=0.2,<0.3", "Pillow>=11,<13"]
+dependencies = ["gemini-bridge>=0.3,<0.4", "Pillow>=11,<13"]
 
 [project.entry-points."gemini_bridge.plugins"]
 godot = "gemini_bridge_godot.plugin:plugin"

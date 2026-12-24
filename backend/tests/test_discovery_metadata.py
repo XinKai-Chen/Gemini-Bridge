@@ -54,7 +54,8 @@ class DiscoveryMetadataTests(unittest.TestCase):
                     init = await session.initialize()
                     self.assertEqual(init.instructions, SERVER_INSTRUCTIONS)
                     self.assertIn("GB_FILES_V1", init.instructions)
-                    self.assertIn("Copy each fileRef verbatim", init.instructions)
+                    self.assertIn("Copy file_card_reply.block verbatim", " ".join(init.instructions.split()))
+                    self.assertIn("keeping each fileRef exact", init.instructions)
                     self.assertIn(
                         "仅在执行用户当前任务需要时调用本机工具。不要为了等待用户插话、维持会话或监视状态而建立长时间等待，"
                         "也不要周期性轮询工具。任务完成后停止调用；用户提出新需求时再继续工作。"
@@ -91,7 +92,8 @@ class DiscoveryMetadataTests(unittest.TestCase):
         win_text = server_instructions("win32")
         self.assertIn("list_windows", win_text)
         self.assertIn("window_screenshot", win_text)
-        self.assertIn("pass its screenshot_path directly to read_image", win_text)
+        self.assertIn("use read_image if your client renders MCP image content", win_text)
+        self.assertIn("or create_download_url otherwise", win_text)
         for non_win in ("linux", "darwin"):
             other_text = server_instructions(non_win)
             self.assertNotIn("list_windows", other_text)

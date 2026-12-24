@@ -219,6 +219,10 @@ export const getServiceCard = async () => (await waitForDesktopApi()).service_ca
 export const setDesktopSecretUrl = (enabled) => request("prefs.setDesktopSecretUrl", { enabled });
 export const launchDesktop = () => request("desktop.launch");
 export const openDesktopTab = (tab) => request("desktop.openTab", { tab });
+export const saveConnectionPrefs = (prefs) => request("connection.save", prefs);
+export const applyConnectionPrefs = () => request("connection.apply");
+export const startNativeRelayLogin = (relayUrl = "") =>
+  request("connection.relayLogin", relayUrl ? { relayUrl: String(relayUrl) } : {});
 export const setLanguage = (lang) =>
   request("prefs.setLanguage", { lang: String(lang ?? "auto") });
 
@@ -272,6 +276,9 @@ export async function openTailscale() {
 }
 
 export async function startRelayLogin(relayUrl) {
+  if (!isDesktopApp()) {
+    return startNativeRelayLogin(relayUrl);
+  }
   const api = await waitForDesktopApi();
   return api.start_relay_login(String(relayUrl || ""));
 }

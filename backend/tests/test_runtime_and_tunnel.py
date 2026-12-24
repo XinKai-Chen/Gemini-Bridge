@@ -321,6 +321,42 @@ class TunnelReliabilityTests(unittest.TestCase):
             desktop_ui._monitor_tunnel(done, "https://test.example", 47645, reports.append)
         self.assertEqual(reports, [1, 0, 1, 2, 3])
 
+    def test_health_ready_falls_back_to_direct_when_proxy_probe_fails(self):
+        import httpx
+
+        calls = []
+
+        class _OkResp:
+            status_code = 200
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def iter_bytes(self):
+                yield b"ready"
+
+        def fake_stream(method, url, *, timeout, trust_env, follow_redirects, headers):
+            calls.append((url, trust_env))
+            if trust_env:
+                raise httpx.ConnectTimeout("proxy stalled")
+            return _OkResp()
+
+        with patch("httpx.stream", side_effect=fake_stream):
+            self.assertTrue(desktop_ui._health_ready("https://bridge.example"))
+        self.assertEqual(calls, [("https://bridge.example/healthz", True), ("https://bridge.example/healthz", False)])
+
+        calls.clear()
+        with patch("httpx.stream", side_effect=fake_stream):
+            self.assertTrue(desktop_ui._health_ready("http://127.0.0.1:47645", local=True))
+        self.assertEqual(calls, [("http://127.0.0.1:47645/healthz", False)])
+
+    def test_monitor_tunnel_respects_custom_max_failures(self):
+        checks = iter([False, True] * 5)
+        reports = []
+        done = MagicMock()
+        done.wait.return_value = done.is_set.return_value = False
+        with patch.object(desktop_ui, "_health_ready", side_effect=checks):
+            desktop_ui._monitor_tunnel(done, "https://test.example", 47645, reports.append, max_failures=5)
+        self.assertEqual(reports, [1, 2, 3, 4, 5])
+
     def test_named_tunnel_uses_http2_protocol_and_monitor_respects_initial_delay(self):
         fake_proc = MagicMock()
         fake_proc.poll.return_value = None

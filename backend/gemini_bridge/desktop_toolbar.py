@@ -15,6 +15,8 @@ from .control_store import CHAT_PATH
 log = logging.getLogger(__name__)
 HOME = re.compile(r"/(?:u/\d+/)?(?:app/?)?")
 NATIVE_ISLAND_ENV = "GEMINI_BRIDGE_NATIVE_ISLAND"
+DWMWA_SYSTEMBACKDROP_TYPE = 38
+DWMSBT_NONE = 1
 
 
 def _env_forces_native_island() -> bool:
@@ -51,6 +53,51 @@ def _ensure_transparent_webview(webview, transparent_color):
     alpha = getattr(current, "A", None)
     if isinstance(alpha, int) and alpha != 0:
         raise OSError(f"WebView2 rejected transparent background (alpha={alpha})")
+
+
+def _disable_system_backdrop(hwnd: int) -> None:
+    """Disable DWM Mica/system backdrop on the transparent toolbar window.
+
+    pywebview's WinForms BrowserForm sets DWMWA_SYSTEMBACKDROP_TYPE to
+    DWMSBT_MAINWINDOW (2) whenever AppsUseLightTheme == 0. Combined with
+    DwmExtendFrameIntoClientArea(-1), Windows 11 paints an opaque dark Mica
+    sheet (#202020) over the whole overlay regardless of SetWindowRgn.
+    """
+    if not hwnd:
+        return
+    try:
+        dwm = ctypes.windll.dwmapi
+        dwm.DwmSetWindowAttribute.argtypes = (
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_void_p,
+            ctypes.c_uint,
+        )
+        dwm.DwmSetWindowAttribute.restype = ctypes.c_long
+        value = ctypes.c_int(DWMSBT_NONE)
+        dwm.DwmSetWindowAttribute(
+            ctypes.c_void_p(hwnd),
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            ctypes.byref(value),
+            ctypes.sizeof(value),
+        )
+    except (AttributeError, OSError):
+        pass
+
+
+def _detach_system_theme_handler(form) -> None:
+    """Detach pywebview's UserPreferenceChanged handler so theme switches
+    (e.g. Auto Dark Mode) cannot re-enable DWM Mica on the toolbar window.
+    """
+    handler = getattr(form, "on_system_theme_changed", None)
+    if handler is None:
+        return
+    try:
+        from Microsoft.Win32 import SystemEvents
+
+        SystemEvents.UserPreferenceChanged -= handler
+    except Exception:
+        log.debug("Could not detach pywebview theme handler", exc_info=True)
 
 
 def dwm_transparency_available() -> bool:
@@ -294,6 +341,8 @@ class ToolbarHost:
             dwm.DwmExtendFrameIntoClientArea.restype = ctypes.c_long
             if dwm.DwmExtendFrameIntoClientArea(ctypes.c_void_p(hwnd), margins):
                 raise OSError("DWM transparency unavailable")
+            _detach_system_theme_handler(form)
+            _disable_system_backdrop(hwnd)
             style = gui.GetWindowLong(hwnd, c.GWL_EXSTYLE)
             gui.SetWindowLong(
                 hwnd,
@@ -377,6 +426,7 @@ class ToolbarHost:
                     )
                     self.window_size = (w, h)
                     if was_hidden:
+                        _disable_system_backdrop(self.hwnd)
                         self._restore_click_through()
                         form.Show()
                         self.pointer_timer.Start()

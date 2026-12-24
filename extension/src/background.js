@@ -24,6 +24,9 @@ import {
   setSessionName,
   setConnectionName,
   setDesktopSecretUrl,
+  saveConnectionPrefs,
+  applyConnectionPrefs,
+  startNativeRelayLogin,
   launchDesktop,
   openDesktopTab,
   setLanguage,
@@ -435,6 +438,21 @@ async function handleOperation(message, sender) {
       return setConnectionName(message.cid, message.name);
     case "prefs.setDesktopSecretUrl":
       return setDesktopSecretUrl(message.enabled);
+    case "connection.save": {
+      const allowedKeys = [
+        "mode", "tunnelProvider", "origin", "port", "authMode", "relayUrl",
+        "tunnelToken", "relayToken", "clearTunnelToken", "clearRelayToken",
+      ];
+      const payload = {};
+      for (const k of allowedKeys) {
+        if (Object.prototype.hasOwnProperty.call(message, k)) payload[k] = message[k];
+      }
+      return saveConnectionPrefs(payload);
+    }
+    case "connection.relayLogin":
+      return startNativeRelayLogin(message.relayUrl ?? "");
+    case "connection.apply":
+      return applyConnectionPrefs();
     case "desktop.launch":
       return launchDesktop();
     case "desktop.openTab":

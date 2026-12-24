@@ -1112,6 +1112,102 @@ class PortFallbackTests(unittest.TestCase):
                     external_tunnel=("https://tunnel.example.com", MagicMock()),
                 )
 
+    def test_native_connection_prefs_roundtrip_and_secret_redaction(self):
+        from gemini_bridge import cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            # 保存含密钥的固定中转配置
+            res = native_host.dispatch(
+                {
+                    "v": 1,
+                    "op": "connection.save",
+                    "mode": "tunnel",
+                    "tunnelProvider": "relay",
+                    "relayUrl": "https://relay.gemini-bridge.bar",
+                    "relayToken": "gbr_super_secret_token",
+                    "tunnelToken": "cf_super_secret_token",
+                    "port": 48888,
+                    "authMode": "secret-url",
+                },
+                directory=directory,
+            )
+            self.assertTrue(res["ok"], res)
+            data = res["data"]
+            self.assertEqual(data["mode"], "tunnel")
+            self.assertEqual(data["tunnelProvider"], "relay")
+            self.assertEqual(data["port"], 48888)
+            self.assertEqual(data["authMode"], "secret-url")
+            self.assertTrue(data["hasRelayToken"])
+            self.assertTrue(data["hasTunnelToken"])
+            self.assertNotIn("gbr_super_secret_token", json.dumps(res))
+            self.assertNotIn("cf_super_secret_token", json.dumps(res))
+            self.assertIn("--tunnel-provider relay", data["cliCommand"])
+            self.assertIn("--port 48888", data["cliCommand"])
+            self.assertIn("--auth secret-url", data["cliCommand"])
+
+            # dashboard.get 必须暴露 capabilities.connectionSettings 且绝不泄露任何密钥
+            dash = native_host.dispatch({"v": 1, "op": "dashboard.get"}, directory=directory)
+            self.assertTrue(dash["ok"])
+            self.assertTrue(dash["data"]["capabilities"]["connectionSettings"])
+            self.assertTrue(dash["data"]["connectionPrefs"]["hasRelayToken"])
+            self.assertNotIn("gbr_super_secret_token", json.dumps(dash))
+            self.assertNotIn("cf_super_secret_token", json.dumps(dash))
+
+            # 不传 token 更新其他字段时应保留已有密钥
+            res2 = native_host.dispatch(
+                {"v": 1, "op": "connection.save", "mode": "serve", "origin": "https://mcp.example.com", "port": 47645},
+                directory=directory,
+            )
+            self.assertTrue(res2["ok"])
+            saved = load_desktop_prefs(directory)
+            self.assertEqual(saved["relayToken"], "gbr_super_secret_token")
+            self.assertEqual(saved["tunnelToken"], "cf_super_secret_token")
+            self.assertEqual(saved["mode"], "serve")
+            self.assertEqual(
+                cli.build_connection_command(saved),
+                "gemini-bridge serve --origin https://mcp.example.com --auth secret-url",
+            )
+
+            # 非法参数应拒绝
+            for bad in (
+                {"mode": "invalid"},
+                {"tunnelProvider": "unknown"},
+                {"port": 80},
+                {"relayUrl": "ftp://evil.example.com"},
+            ):
+                self.assertFalse(native_host.dispatch({"v": 1, "op": "connection.save", **bad}, directory=directory)["ok"])
+
+    def test_cli_tunnel_supports_relay_provider_and_start_command(self):
+        from types import SimpleNamespace
+        from gemini_bridge import cli
+
+        with tempfile.TemporaryDirectory() as tmp, patch("gemini_bridge.relay_client.start_relay_tunnel") as mock_relay:
+            directory = Path(tmp)
+            save_desktop_prefs(
+                directory,
+                {
+                    "mode": "tunnel",
+                    "tunnelProvider": "relay",
+                    "relayUrl": "https://relay.gemini-bridge.bar",
+                    "relayToken": "gbr_saved_token",
+                },
+            )
+            fake_proc = MagicMock()
+            fake_proc.poll.return_value = None
+            mock_relay.return_value = ("https://demo.relay.gemini-bridge.bar", fake_proc)
+            args = SimpleNamespace(
+                origin=None,
+                tunnel_token=None,
+                tunnel_provider="relay",
+                relay_url=None,
+                relay_token=None,
+            )
+            with cli._resolve_tunnel_context("tunnel", args, 47645, directory=directory) as (origin, proc):
+                self.assertEqual(origin, "https://demo.relay.gemini-bridge.bar")
+                self.assertIs(proc, fake_proc)
+            mock_relay.assert_called_once_with("https://relay.gemini-bridge.bar", "gbr_saved_token", 47645)
+
 
 if __name__ == "__main__":
     unittest.main()

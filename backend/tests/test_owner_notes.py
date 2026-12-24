@@ -210,7 +210,7 @@ class OwnerNotesTests(unittest.TestCase):
                 (project / "small.gif").write_bytes(base64.b64decode(
                     "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="))
                 native("notes.enqueue", text="保留原图", cid=cid, sessionPath="/app/A", **{"from": "codex"})
-                result = await call("read_image", path="small.gif")
+                result = await call("read_image", path="small.gif", delivery="mcp_native")
                 self.assertIn("image", [block["type"] for block in result["content"][:-1]])
                 image_note, = json.loads(result["content"][-1]["text"])["_owner_messages"]
                 self.assertEqual((image_note["text"], image_note["from"]), ("保留原图", "codex"))

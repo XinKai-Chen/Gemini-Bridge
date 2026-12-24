@@ -725,13 +725,64 @@ def named_tunnel(token, origin, port, *, directory=None):
         stop_tunnel_process(proc)
 
 
+@contextlib.contextmanager
+def relay_tunnel(relay_url, relay_token, port):
+    """启动内置 WebSocket 固定中转隧道（Relay）。"""
+    from .relay_client import start_relay_tunnel
+
+    if not (relay_token or "").strip():
+        raise ValueError("Relay token is required. Run `gemini-bridge relay-login` or pass --relay-token.")
+    origin, proc = start_relay_tunnel(relay_url, relay_token, port)
+    try:
+        yield origin, proc
+    finally:
+        stop_tunnel_process(proc)
+
+
+def build_connection_command(prefs):
+    """根据已保存的连接偏好生成脱敏的 CLI 启动命令（不含任何明文密钥）。"""
+    mode = prefs.get("mode") if prefs.get("mode") in ("tunnel", "serve") else "tunnel"
+    provider = prefs.get("tunnelProvider") if prefs.get("tunnelProvider") in ("cloudflare", "tailscale", "relay") else "cloudflare"
+    auth_mode = prefs.get("authMode") if prefs.get("authMode") in ("oauth", "secret-url") else "oauth"
+    origin = str(prefs.get("origin") or "").strip()
+    relay_url = str(prefs.get("relayUrl") or "").strip()
+    port = prefs.get("port")
+    parts = ["gemini-bridge", mode]
+    if mode == "tunnel":
+        if provider == "relay":
+            parts.extend(["--tunnel-provider", "relay"])
+            if relay_url and relay_url != "https://relay.gemini-bridge.bar":
+                parts.extend(["--relay-url", relay_url])
+        elif provider == "tailscale":
+            parts.extend(["--tunnel-provider", "tailscale"])
+        elif origin:
+            parts.extend(["--origin", origin])
+    elif origin:
+        parts.extend(["--origin", origin])
+    if port not in (None, "", 47645):
+        parts.extend(["--port", str(port)])
+    if auth_mode == "secret-url":
+        parts.extend(["--auth", "secret-url"])
+    return " ".join(parts)
+
+
 def _resolve_tunnel_context(mode, args, port, *, directory=None):
     origin_arg = getattr(args, "origin", None) or os.environ.get("GEMINI_BRIDGE_ORIGIN")
     token_arg = getattr(args, "tunnel_token", None) or os.environ.get("GEMINI_BRIDGE_TUNNEL_TOKEN")
+    provider_arg = getattr(args, "tunnel_provider", None) or os.environ.get("GEMINI_BRIDGE_TUNNEL_PROVIDER")
+    relay_url_arg = getattr(args, "relay_url", None) or os.environ.get("GEMINI_BRIDGE_RELAY_URL")
+    relay_token_arg = getattr(args, "relay_token", None) or os.environ.get("GEMINI_BRIDGE_RELAY_TOKEN")
     if mode == "tunnel":
+        if provider_arg == "relay" or (relay_token_arg and provider_arg in (None, "relay")):
+            from .desktop_ui import DEFAULT_DESKTOP_PREFS, load_desktop_prefs
+
+            saved = load_desktop_prefs(directory) if directory is not None else DEFAULT_DESKTOP_PREFS
+            url = relay_url_arg or saved.get("relayUrl") or DEFAULT_DESKTOP_PREFS["relayUrl"]
+            token = relay_token_arg or saved.get("relayToken") or ""
+            return relay_tunnel(url, token, port)
         if token_arg:
             return named_tunnel(token_arg, origin_arg, port, directory=directory)
-        return quick_tunnel(port, directory=directory, provider=getattr(args, "tunnel_provider", None))
+        return quick_tunnel(port, directory=directory, provider=provider_arg)
     return contextlib.nullcontext((validate_origin(origin_arg, port), None))
 
 
@@ -861,6 +912,8 @@ def run_app(directory, args):
         "enablePower": bool(args.enable_power),
         "approvalWait": args.approval_wait,
         "tunnelProvider": args.tunnel_provider or os.environ.get("GEMINI_BRIDGE_TUNNEL_PROVIDER") or saved["tunnelProvider"],
+        "relayUrl": getattr(args, "relay_url", None) or os.environ.get("GEMINI_BRIDGE_RELAY_URL") or saved["relayUrl"],
+        "relayToken": getattr(args, "relay_token", None) or os.environ.get("GEMINI_BRIDGE_RELAY_TOKEN") or saved["relayToken"],
     }
     controller = ServiceController(directory, initial_config)
     if not args.no_autostart:
@@ -876,6 +929,75 @@ def run_app(directory, args):
     finally:
         controller.stop()
         guard.release()
+
+
+def relay_login(directory, relay_url=None, *, timeout=300.0):
+    """通过系统浏览器完成免费固定中转（Relay）登录并自动保存凭证到本机偏好。"""
+    from .desktop_ui import DEFAULT_DESKTOP_PREFS, load_desktop_prefs, save_desktop_prefs
+    from .relay_client import start_relay_browser_login
+
+    saved = load_desktop_prefs(directory)
+    target_url = (relay_url or saved.get("relayUrl") or DEFAULT_DESKTOP_PREFS["relayUrl"]).strip()
+    done = threading.Event()
+    result = {}
+
+    def _on_credentials(base, token, origin, slug):
+        current = load_desktop_prefs(directory)
+        current.update({
+            "mode": "tunnel",
+            "tunnelProvider": "relay",
+            "relayUrl": base,
+            "relayToken": token,
+        })
+        save_desktop_prefs(directory, current)
+        result["origin"] = origin
+        result["slug"] = slug
+        done.set()
+
+    info = start_relay_browser_login(target_url, _on_credentials)
+    print(f"Open in browser to sign in: {info['loginUrl']}", flush=True)
+    if not done.wait(timeout=timeout):
+        raise RuntimeError("Timed out waiting for relay browser sign-in.")
+    print(f"Relay connected: {result.get('origin', '')}", flush=True)
+    print("Run `gemini-bridge tunnel --tunnel-provider relay` or `gemini-bridge start` to connect.", flush=True)
+    return result
+
+
+def run_saved(directory, args):
+    """按 desktop_prefs.json 中保存的连接选项直接启动服务（适合 Linux/macOS 与浏览器扩展联动）。"""
+    from types import SimpleNamespace
+    from .desktop_ui import ServiceController, load_desktop_prefs
+
+    prefs = load_desktop_prefs(directory)
+    mode = prefs["mode"]
+    run_args = SimpleNamespace(
+        command=mode,
+        port=prefs["port"],
+        origin=prefs["origin"] or None,
+        tunnel_token=prefs["tunnelToken"] or None,
+        tunnel_provider=prefs["tunnelProvider"],
+        relay_url=prefs["relayUrl"] or None,
+        relay_token=prefs["relayToken"] or None,
+        auth=prefs["authMode"],
+        no_plugins=bool(getattr(args, "no_plugins", False)),
+        plugin=getattr(args, "plugin", None),
+        enable_power=bool(getattr(args, "enable_power", False)),
+        approval_wait=getattr(args, "approval_wait", None),
+    )
+    if mode == "tunnel":
+        def announce(url, service, path, auth):
+            if url:
+                print(f"MCP endpoint: {url}{path}", flush=True)
+            else:
+                print("Local MCP running. Waiting for public tunnel.", flush=True)
+
+        controller = ServiceController(directory)
+        try:
+            controller.run_managed(run_args, announce, threading.Event(), console=True)
+        finally:
+            controller.stop()
+    else:
+        run(directory, run_args, mode="serve")
 
 
 def approve(directory, ticket):
@@ -929,6 +1051,19 @@ def main(argv=None):
     commands.add_parser("remove", help="Unregister a project").add_argument("name")
     commands.add_parser("projects", help="List registered projects")
     commands.add_parser("approve", help="Approve the OAuth link code shown in your browser").add_argument("code")
+    relay_cmd = commands.add_parser("relay-login", help="Sign in to a fixed-URL Relay server and save credentials locally")
+    relay_cmd.add_argument("--relay-url", help="Relay server base URL (defaults to saved preference or official relay)")
+    start_cmd = commands.add_parser("start", help="Start MCP service using the saved connection preferences")
+    start_selected = start_cmd.add_mutually_exclusive_group()
+    start_selected.add_argument("--no-plugins", action="store_true")
+    start_selected.add_argument("--plugin", action="append", help="Enable only the named installed plugins")
+    start_cmd.add_argument("--enable-power", action="store_true", help="Enable the optional Linux logind tools")
+    start_cmd.add_argument(
+        "--approval-wait",
+        type=float,
+        default=None,
+        help="Seconds to wait for quick local approval before returning pending (0-45; env GEMINI_BRIDGE_APPROVAL_WAIT_SECONDS)",
+    )
     install = commands.add_parser("install-host", help="Register the user-level browser native host")
     install.add_argument("--chrome-id", action="append", default=[], help="Chromium extension ID; repeat for multiple IDs")
     desktop = commands.add_parser("desktop", help="Launch the standalone desktop approval companion")
@@ -963,10 +1098,12 @@ def main(argv=None):
             serve.add_argument("--tunnel-token", help="Cloudflare Named Tunnel token for a fixed HTTPS domain")
             serve.add_argument(
                 "--tunnel-provider",
-                choices=("auto", "cloudflare", "tailscale"),
+                choices=("auto", "cloudflare", "tailscale", "relay"),
                 default=None,
-                help="Use Cloudflare (default) or Tailscale Funnel (requires user login)",
+                help="Use Cloudflare (default), built-in fixed-URL Relay, or Tailscale Funnel",
             )
+            serve.add_argument("--relay-url", help="Fixed-URL Relay server base URL (e.g. https://relay.gemini-bridge.bar)")
+            serve.add_argument("--relay-token", help="Fixed-URL Relay bearer token (gbr_...)")
         if name == "app":
             serve.add_argument("--mode", choices=("tunnel", "serve"), default=None,
                                help="Run with a tunnel or local/reverse-proxy serve mode (defaults to saved preference)")
@@ -1072,6 +1209,14 @@ def main(argv=None):
                     print(edit_projects(directory, args))
         elif args.command == "approve":
             approve(directory, args.code)
+        elif args.command == "relay-login":
+            relay_login(directory, getattr(args, "relay_url", None))
+        elif args.command == "start":
+            prior = signal.signal(signal.SIGTERM, terminate)
+            try:
+                run_saved(directory, args)
+            finally:
+                signal.signal(signal.SIGTERM, prior)
         elif args.command == "install-host":
             from .install_host import install as register
 

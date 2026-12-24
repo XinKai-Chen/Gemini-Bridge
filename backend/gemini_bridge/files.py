@@ -666,6 +666,7 @@ def add_file_tools(
                 "overwrite": overwrite,
                 "expires_in_seconds": ttl_seconds,
                 "example_curl": f'curl -fsS -T "/path/in/sandbox" "{url}"',
+                "example_curl_post": f'curl -fsS -X POST -H "Content-Type: application/octet-stream" -T "/path/in/sandbox" "{url}"',
             }
 
     if upload_issuer and create_download_ticket:
