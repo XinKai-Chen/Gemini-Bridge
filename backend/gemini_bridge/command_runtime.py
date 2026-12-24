@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 from .command_cancellation import CommandCancellation
 from .command_policy import command_prefix
 from .permission_scope import Scope
+from .ssh_transport import is_ssh_uri, normalize_remote_path, parse_ssh_uri, ssh_uri
 
 ACTIONS = {"run_command", "command_status", "stop_command"}
 MAX_ACTIVE = 6
@@ -270,16 +271,45 @@ class CommandJobs:
 
 def register_commands(ctx):
     jobs = CommandJobs()
+    remote_jobs: dict[str, tuple[str, str, dict]] = {}
     mcp = ctx.mcp
     mcp.command_cancellation = CommandCancellation()
 
+    def lookup_remote(job_id, cid):
+        entry = remote_jobs.get(job_id)
+        if entry is None or entry[0] != cid:
+            return None
+        return entry
+
     def resolve(resolver, cid, action, arguments):
         if action != "run_command":
+            remote = lookup_remote(arguments["job_id"], cid)
+            if remote is not None:
+                return Scope(remote[1], (), [], f"{action} {arguments['job_id']}")
             job = jobs.lookup(arguments["job_id"], cid)
             return Scope(job.project, (), [], f"{action} {job.id}")
         command = arguments["command"]
         if not command.strip() or "\0" in command:
             raise ValueError("Provide a non-empty shell command without NUL characters.")
+        ssh_match = resolver.projects.ssh_spec(arguments["project"]) if callable(getattr(resolver.projects, "ssh_spec", None)) else None
+        if ssh_match is not None:
+            if arguments["worktree"] is not None:
+                raise ValueError("Linked worktree override is not supported for SSH workspaces.")
+            project, spec = ssh_match
+            rcwd = normalize_remote_path(spec["ssh"]["remote_root"], arguments["cwd"])
+            st = resolver.projects.ssh.call(spec, "stat", {"path": rcwd}, timeout=15.0, retry_on_disconnect=True)
+            if not st.get("exists") or st.get("kind") != "directory":
+                raise PermissionError("Command working directory must belong to the registered SSH project.")
+            target_uri = ssh_uri(spec, rcwd)
+            return Scope(
+                project,
+                ("command",),
+                [target_uri],
+                f"{action} · {target_uri}"[:1800],
+                command_prefix=command_prefix(command, posix=True),
+                impact_key="approval.impact.run_command",
+                impact_args={"cwd": target_uri},
+            )
         _, _, checkout = resolver.select(arguments["project"], arguments["worktree"])
         cwd = resolver.projects.path(checkout, arguments["cwd"])
         if not cwd.is_dir():
@@ -308,6 +338,26 @@ def register_commands(ctx):
         # job_id first, then let command_status short-polling carry the wait.
         timeout_seconds = min(timeout_seconds, FOREGROUND_WAIT_CAP)
         cid, scope, _ = ctx.current_call()
+        if is_ssh_uri(scope.targets[0]):
+            _, spec = ctx.projects.ssh_spec(scope.project)
+            rcwd = normalize_remote_path(spec["ssh"]["remote_root"], scope.targets[0])
+            res = await asyncio.to_thread(
+                ctx.projects.ssh.call,
+                spec,
+                "cmd_start",
+                {
+                    "command": command,
+                    "cwd": rcwd,
+                    "project": scope.project,
+                    "timeout_seconds": timeout_seconds,
+                    "background": background,
+                },
+                timeout=timeout_seconds + 15.0,
+            )
+            remote_jobs[res["job_id"]] = (cid, scope.project, spec)
+            if len(remote_jobs) > MAX_HISTORY * 2:
+                remote_jobs.pop(next(iter(remote_jobs)))
+            return CommandResult(**res)
         return await jobs.run(command, Path(scope.targets[0]), cid, scope.project, timeout_seconds, background,
                               bind_job=getattr(ctx.mcp.permissions, "bind_job", None),
                               prepare_command=getattr(ctx.mcp.permissions, "prepare_command", None))
@@ -317,6 +367,26 @@ def register_commands(ctx):
                              wait_seconds: Annotated[float, Field(ge=0, le=STATUS_WAIT_MAX)] = 0) -> CommandResult:
         """Read newly arrived stdout and stderr since the previous status call, plus state and exit code. wait_seconds (0-35) keeps this call open until the command finishes or the wait elapses; steering messages also end the wait without stopping the command. Repeat only for finite foreground jobs whose result is still needed."""
         cid, _, _ = ctx.current_call()
+        remote = lookup_remote(job_id, cid)
+        if remote is not None:
+            _, _, spec = remote
+            pending_steer = getattr(ctx.mcp.permissions, "pending_steer", None)
+            deadline = time.monotonic() + wait_seconds
+            while True:
+                remaining = max(0.0, deadline - time.monotonic())
+                step = min(remaining, 1.0) if wait_seconds else 0.0
+                res = await asyncio.to_thread(
+                    ctx.projects.ssh.call,
+                    spec,
+                    "cmd_status",
+                    {"job_id": job_id, "tail_bytes": tail_bytes, "wait_seconds": step},
+                    timeout=step + 15.0,
+                    retry_on_disconnect=True,
+                )
+                if res.get("state") != "running" or not wait_seconds or time.monotonic() >= deadline:
+                    return CommandResult(**res)
+                if pending_steer and pending_steer(cid):
+                    return CommandResult(**res)
         job = jobs.lookup(job_id, cid)
         if wait_seconds and not job.done.is_set():
             pending_steer = getattr(ctx.mcp.permissions, "pending_steer", None)
@@ -332,6 +402,17 @@ def register_commands(ctx):
     async def stop_command(job_id: str) -> CommandResult:
         """Stop your command's local process session and retain its last output."""
         cid, _, _ = ctx.current_call()
+        remote = lookup_remote(job_id, cid)
+        if remote is not None:
+            _, _, spec = remote
+            res = await asyncio.to_thread(
+                ctx.projects.ssh.call,
+                spec,
+                "cmd_stop",
+                {"job_id": job_id},
+                timeout=15.0,
+            )
+            return CommandResult(**res)
         return await jobs.stop(jobs.lookup(job_id, cid))
 
     ctx.register_tools(ACTIONS, resolve)

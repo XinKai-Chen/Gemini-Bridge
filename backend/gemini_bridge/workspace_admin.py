@@ -15,6 +15,7 @@ from .i18n import t
 from .path_reveal import RevealError, resolve_target
 from .platform_files import unc_anchor
 from .settings import drive_roots_allowed, drive_roots_override, is_drive_root
+from .ssh_transport import SshManager, is_ssh_spec, ssh_uri, ssh_workspace_name, validate_ssh_config
 
 LIMIT = 8192
 NAME = re.compile(r"[a-zA-Z0-9_-]{1,64}")
@@ -68,7 +69,11 @@ def workspace_name(root):
 
 def registered_workspace(root, entries, guard, *, directory, replacing=None):
     """Return an exact registration; reject a second owner for a linked checkout."""
-    roots = {guard(spec["root"]): name for name, spec in entries.items() if name != replacing}
+    roots = {
+        guard(spec["root"]): name
+        for name, spec in entries.items()
+        if name != replacing and not is_ssh_spec(spec)
+    }
     if root in roots:
         return roots[root]
     # Every checkout (including one with a .git file) lists the entire worktree
@@ -104,6 +109,36 @@ def revoke_workspace_access(store, db, project_id):
 def native_add(catalog, request, *, directory=None):
     message = {k: request[k] for k in ("path", "name", "makeDefault") if k in request}
     return native_workspace_request(catalog, message, directory=directory)
+
+
+def native_add_ssh(catalog, request, *, directory=None):
+    if not (catalog.get("workspaceEndpoint") or {}).get("sshAddSupported"):
+        raise WorkspaceError("unavailable", t("workspace.update_helper", directory=directory))
+    name = request.get("name", "")
+    make_default = request.get("makeDefault", False)
+    if not isinstance(name, str) or (name and not NAME.fullmatch(name)):
+        raise WorkspaceError("invalid_name", t("workspace.id_format", directory=directory))
+    if type(make_default) is not bool:
+        raise WorkspaceError("invalid_request", t("workspace.default_boolean", directory=directory))
+    try:
+        cfg = validate_ssh_config(request["host"], request["remoteRoot"],
+                                  user=request.get("user"), port=request.get("port"))
+    except ValueError as exc:
+        raise WorkspaceError("invalid_path", str(exc)) from exc
+    manager = SshManager()
+    try:
+        info = manager.probe(cfg, timeout=12)
+    except (OSError, ValueError) as exc:
+        raise WorkspaceError("ssh_connection_failed", t("workspace.ssh_connection_failed", directory=directory,
+                                                         detail=str(exc)[:500])) from exc
+    finally:
+        manager.close_all()
+    if info.get("is_dir") is not True:
+        raise WorkspaceError("invalid_path", t("workspace.ssh_directory_missing", directory=directory))
+    return native_workspace_request(catalog, {
+        "op": "projects.addSsh", "host": cfg["host"], "remoteRoot": cfg["remote_root"],
+        "user": cfg["user"], "port": cfg["port"], "name": name, "makeDefault": make_default,
+    }, directory=directory)
 
 
 def native_remove(catalog, request, *, directory=None):
@@ -157,7 +192,7 @@ class WorkspaceAdmin:
         async with server:
             # A browser-launched native host need not inherit the service's environment.
             endpoint = {"port": server.sockets[0].getsockname()[1], "key": self.key,
-                        "driveRootsOverride": drive_roots_override()}
+                        "driveRootsOverride": drive_roots_override(), "sshAddSupported": True}
             with self.store.tx() as db:
                 self._update_catalog(db, workspaceEndpoint=endpoint, revealSupported=True,
                                      fileCardsSupported=self.file_cards is not None)
@@ -190,6 +225,8 @@ class WorkspaceAdmin:
                     fields, required_key = {"projectId"}, "projectId"
                 elif action == "projects.add":
                     fields, required_key = {"path", "name", "makeDefault"}, "path"
+                elif action == "projects.addSsh":
+                    fields, required_key = {"host", "remoteRoot", "user", "port", "python", "name", "makeDefault", "replace"}, "host"
                 else:
                     raise WorkspaceError("invalid_request", t("workspace.invalid_request", directory=self.directory))
                 if required_key not in request or set(request) - fields:
@@ -203,6 +240,18 @@ class WorkspaceAdmin:
                         data = await asyncio.to_thread(self.resolve_file_card, request)
                     elif action == "projects.remove":
                         data = await asyncio.to_thread(self.remove, request["projectId"])
+                    elif action == "projects.addSsh":
+                        data = await asyncio.to_thread(
+                            self.add_ssh,
+                            request["host"],
+                            request.get("remoteRoot", ""),
+                            name=request.get("name", ""),
+                            user=request.get("user"),
+                            port=request.get("port"),
+                            python_bin=request.get("python") or "python3",
+                            make_default=request.get("makeDefault", False),
+                            replace=request.get("replace", False),
+                        )
                     else:
                         data = await asyncio.to_thread(self.add, request["path"], request.get("name", ""),
                                                        request.get("makeDefault", False))
@@ -290,6 +339,61 @@ class WorkspaceAdmin:
 
         self._persist_projects(current, entries, default, on_tx=on_tx)
         return {"id": name, "path": str(root), "tasks": list(entries[name]["tasks"]), "isDefault": name == default}
+
+    def add_ssh(
+        self,
+        host,
+        remote_root,
+        *,
+        name="",
+        user=None,
+        port=None,
+        python_bin="python3",
+        make_default=False,
+        replace=False,
+    ):
+        if type(make_default) is not bool or type(replace) is not bool:
+            raise WorkspaceError("invalid_request", t("workspace.default_boolean", directory=self.directory))
+        if not isinstance(name, str) or (name and not NAME.fullmatch(name)):
+            raise WorkspaceError("invalid_name", t("workspace.id_format", directory=self.directory))
+        try:
+            cfg = validate_ssh_config(host, remote_root, user=user, port=port, python_bin=python_bin)
+        except ValueError as exc:
+            raise WorkspaceError("invalid_path", str(exc)) from exc
+        uri = ssh_uri(cfg)
+        current = self.projects.config
+        entries = dict(current["projects"])
+        existing = next(
+            (proj for proj, spec in entries.items() if is_ssh_spec(spec) and spec.get("root") == uri),
+            None,
+        )
+        if existing and not replace:
+            name = existing
+            reset_access = False
+        else:
+            name = name or ssh_workspace_name(cfg["host"], cfg["remote_root"])
+            if not NAME.fullmatch(name):
+                raise WorkspaceError("invalid_name", t("workspace.id_format", directory=self.directory))
+            if (name in entries and not replace) or (name not in entries and len(entries) >= 64):
+                raise WorkspaceError("project_conflict", t("workspace.id_conflict", directory=self.directory))
+            reset_access = name not in entries
+            entries[name] = {
+                "kind": "ssh",
+                "root": uri,
+                "ssh": cfg,
+                "instructions": [],
+                "tasks": {},
+            }
+        default = name if make_default or current["default"] is None else current["default"]
+
+        def on_tx(db):
+            if reset_access:
+                revoke_workspace_access(self.store, db, name)
+            if make_default and self.on_default:
+                self.on_default(db, name)
+
+        self._persist_projects(current, entries, default, on_tx=on_tx)
+        return {"id": name, "path": uri, "kind": "ssh", "tasks": list(entries[name]["tasks"]), "isDefault": name == default}
 
     def remove(self, project_id):
         """从已登记工作区列表中移除指定项目（不删除磁盘上的任何真实目录与文件）。"""

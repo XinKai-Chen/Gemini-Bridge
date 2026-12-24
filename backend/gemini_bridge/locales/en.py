@@ -289,6 +289,8 @@ MESSAGES = {
     "workspace.picker_title": "Select workspace folder",
     "workspace.picker_unavailable": "System folder picker is unavailable in this desktop environment.",
     "workspace.save_failed": "Could not save the workspace. Check the local helper.",
+    "workspace.ssh_connection_failed": "Could not verify the SSH workspace: {detail}",
+    "workspace.ssh_directory_missing": "Connected over SSH, but the remote directory does not exist or is inaccessible.",
     "workspace.shutting_down": "The local helper is shutting down.",
     "workspace.drive_root_disabled": "Drive-root workspaces are disabled. Enable whole-disk access in the extension settings first.",
     "workspace.unsuitable_directory": "The directory does not exist, is inaccessible, or is protected.",

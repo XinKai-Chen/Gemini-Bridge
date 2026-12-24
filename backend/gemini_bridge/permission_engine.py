@@ -640,7 +640,7 @@ class Permissions:
                     raise ValueError(t("permission.approval_too_large", lang=lang))
                 allow_hints = policy.get("read") == "allow"
                 signature, diff = await asyncio.to_thread(
-                    preview, name, a, scope, lang=lang, allow_hints=allow_hints
+                    preview, name, a, scope, lang=lang, allow_hints=allow_hints, projects=self.projects
                 )
                 with self.store.tx() as db:
                     if self.store.policy(db, cid, scope.project)[0] != revision:
@@ -892,7 +892,13 @@ class Permissions:
             rules = raw.get("inline_instructions") or []
         else:
             spec = self.projects.config["projects"][scope.project]
-            rules = self.projects.instruction_data(Path(scope.checkout), spec, scope.instruction_exclusions)["inline_instructions"]
+            if callable(getattr(self.projects, "is_ssh", None)) and self.projects.is_ssh(scope.project):
+                try:
+                    rules = self.projects.ssh_instruction_data(spec)["inline_instructions"]
+                except Exception:
+                    rules = []
+            else:
+                rules = self.projects.instruction_data(Path(scope.checkout), spec, scope.instruction_exclusions)["inline_instructions"]
         digest = hashlib.sha256(
             json.dumps(rules, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         ).hexdigest()
@@ -930,8 +936,12 @@ class Permissions:
         context = active_call.set((cid, scope, revision))
         sess_ctx = current_session.set(session)
         plugin_tool = self.plugins.tools.get(name)
-        publishes = name in {"apply_patch", "write_file", "patch_project_files", "write_project_files"} or (
-            plugin_tool and plugin_tool.protects_publish
+        publishes = (
+            not (callable(getattr(self.projects, "is_ssh", None)) and self.projects.is_ssh(scope.project))
+            and (
+                name in {"apply_patch", "write_file", "patch_project_files", "write_project_files"}
+                or (plugin_tool and plugin_tool.protects_publish)
+            )
         )
         publish_token = before_publish.set(validate_publish if publishes else None)
         binding = reply_session.set(session["token"] if name == "run_command" and session else None)
@@ -956,7 +966,9 @@ class Permissions:
                 plugin_tool.on_result(self, cid, name, scope, raw)
             finally:
                 current_session.reset(sess_ctx2)
-        if file_cards := getattr(self, "file_cards", None):
+        if (file_cards := getattr(self, "file_cards", None)) and not (
+            callable(getattr(self.projects, "is_ssh", None)) and self.projects.is_ssh(scope.project)
+        ):
             file_cards.publish(name, raw, session)
         if allow_read and executing_job.get()[1] is None:
             self._attach_instructions(raw, name, scope, session)
@@ -1049,7 +1061,7 @@ class Permissions:
             args = json.loads(row["args"])
             scope = self.resolver.resolve(cid, name, args)
             lang = self.store.language()
-            signature, _ = await asyncio.to_thread(preview, name, args, scope, lang=lang)
+            signature, _ = await asyncio.to_thread(preview, name, args, scope, lang=lang, projects=self.projects)
             with self.store.tx() as db:
                 self.store.expire(db)
                 latest = db.execute("SELECT * FROM approvals WHERE id=?", (aid,)).fetchone()

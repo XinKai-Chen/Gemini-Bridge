@@ -42,9 +42,7 @@ def windows_prefix(command):
     return words[0]
 
 
-def command_prefix(command):
-    if os.name == "nt":
-        return windows_prefix(command)
+def posix_command_prefix(command):
     if any(char in SHELL_SYNTAX or (ord(char) < 32 and char != "\t") for char in command):
         return None
     try:
@@ -60,11 +58,22 @@ def command_prefix(command):
     return prefix
 
 
+def command_prefix(command, *, posix: bool = False):
+    if posix:
+        return posix_command_prefix(command)
+    if os.name == "nt":
+        return windows_prefix(command)
+    return posix_command_prefix(command)
+
+
 def valid_prefixes(value):
     return (
         isinstance(value, list)
         and len(value) <= 64
-        and all(isinstance(item, str) and command_prefix(item) == item for item in value)
+        and all(
+            isinstance(item, str) and (command_prefix(item) == item or posix_command_prefix(item) == item)
+            for item in value
+        )
         and len(set(value)) == len(value)
     )
 

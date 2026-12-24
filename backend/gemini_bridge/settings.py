@@ -45,6 +45,8 @@ LOCAL_SETTINGS_FILE = "local_settings.json"
 
 
 def is_drive_root(value) -> bool:
+    if isinstance(value, str) and value.startswith("ssh://"):
+        return False
     path = Path(value)
     if not (path.is_absolute() and path == Path(path.anchor)):
         return False

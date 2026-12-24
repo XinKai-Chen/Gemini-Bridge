@@ -560,6 +560,21 @@ def _publish_patches(plans):
 
 
 def _patch_batch(projects, files, dry_run, project, worktree, return_diff=False):
+    ssh_match = projects.ssh_spec(project)
+    if ssh_match is not None:
+        if worktree is not None:
+            raise ValueError("Linked worktree override is not supported for SSH workspaces.")
+        _, spec = ssh_match
+        return projects.ssh.call(
+            spec,
+            "patch_batch",
+            {
+                "files": [item.model_dump() for item in files],
+                "dry_run": dry_run,
+                "return_diff": return_diff,
+            },
+            timeout=30.0,
+        )
     _, _, checkout = projects.select(project, worktree)
     include_diff = bool(dry_run or return_diff)
     with _writers:
@@ -587,6 +602,17 @@ def batch_write_data(content):
 
 
 def _write_batch(projects, files, project, worktree):
+    ssh_match = projects.ssh_spec(project)
+    if ssh_match is not None:
+        if worktree is not None:
+            raise ValueError("Linked worktree override is not supported for SSH workspaces.")
+        _, spec = ssh_match
+        return projects.ssh.call(
+            spec,
+            "write_batch",
+            {"files": [item.model_dump() for item in files]},
+            timeout=30.0,
+        )
     _, _, checkout = projects.select(project, worktree)
     results = []
     with _writers:
@@ -609,6 +635,18 @@ def _write_batch(projects, files, project, worktree):
 
 
 def _read_batch(projects, files, project, worktree):
+    ssh_match = projects.ssh_spec(project)
+    if ssh_match is not None:
+        if worktree is not None:
+            raise ValueError("Linked worktree override is not supported for SSH workspaces.")
+        _, spec = ssh_match
+        return projects.ssh.call(
+            spec,
+            "read_batch",
+            {"files": [item.model_dump() for item in files]},
+            timeout=25.0,
+            retry_on_disconnect=True,
+        )
     _, _, checkout = projects.select(project, worktree)
     results = []
     for item in files:
@@ -626,6 +664,15 @@ def add_edit_tools(mcp, projects):
                    max_lines: Annotated[int, Field(ge=1, le=400)] = 100,
                    project: str | None = None, worktree: str | None = None) -> dict:
         """Read numbered lines (1-based) of a local UTF-8 source/project file (按行号读取本机项目代码/文本文件). Returns exact text, next_line and whole-file sha256 for apply_patch."""
+        ssh_match = projects.ssh_spec(project)
+        if ssh_match is not None:
+            if worktree is not None:
+                raise ValueError("Linked worktree override is not supported for SSH workspaces.")
+            _, spec = ssh_match
+            return projects.ssh.call(
+                spec, "read_lines", {"path": path, "start_line": start_line, "max_lines": max_lines},
+                timeout=20.0, retry_on_disconnect=True,
+            )
         _, _, checkout = projects.select(project, worktree)
         return lines_at(projects.path(checkout, path), start_line, max_lines)
 
@@ -643,6 +690,23 @@ def add_edit_tools(mcp, projects):
                     dry_run: bool = False, return_diff: bool = False,
                     project: str | None = None, worktree: str | None = None) -> dict:
         """Edit an existing local project file by replacing exact old_text with new_text (精准修改本机代码/项目文件，优先使用，会弹出本机 Diff 审批); all edits refer to the original. Rejects stale hashes, ambiguous or overlapping matches. Optional start_line disambiguates; dry_run previews the unified diff; set return_diff=true to include the unified diff after writing."""
+        ssh_match = projects.ssh_spec(project)
+        if ssh_match is not None:
+            if worktree is not None:
+                raise ValueError("Linked worktree override is not supported for SSH workspaces.")
+            _, spec = ssh_match
+            return projects.ssh.call(
+                spec,
+                "apply_patch",
+                {
+                    "path": path,
+                    "expected_sha256": expected_sha256,
+                    "edits": [e.model_dump() for e in edits],
+                    "dry_run": dry_run,
+                    "return_diff": return_diff,
+                },
+                timeout=30.0,
+            )
         _, _, checkout = projects.select(project, worktree)
         dest = projects.path(checkout, path)
         return patch_at(dest, str(dest.relative_to(checkout)), expected_sha256, edits, dry_run, return_diff=return_diff)

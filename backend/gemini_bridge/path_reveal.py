@@ -12,6 +12,7 @@ import uuid
 from .i18n import t
 from .platform_files import unc_anchor
 from .settings import drive_roots_allowed, is_drive_root
+from .ssh_transport import is_ssh_spec
 
 
 class RevealError(ValueError):
@@ -32,7 +33,7 @@ def resolve_target(value, project_id, projects, *, account_access=False, directo
     if os.name != "nt" and PureWindowsPath(value).drive:
         raise RevealError("invalid_path", t("reveal.os_mismatch", directory=directory))
     registry = projects.config
-    entries = registry["projects"]
+    entries = {name: spec for name, spec in registry["projects"].items() if not is_ssh_spec(spec)}
     if not account_access and not drive_roots_allowed(directory):
         entries = {name: spec for name, spec in entries.items() if not is_drive_root(spec["root"])}
     if project_id is not None and (not isinstance(project_id, str) or project_id not in entries):

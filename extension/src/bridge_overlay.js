@@ -7502,6 +7502,10 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     return Boolean(dash?.capabilities?.workspaceAdd) && typeof transport.addWorkspace === "function";
   }
 
+  function canAddSshWorkspace() {
+    return Boolean(state.dashboard?.capabilities?.workspaceAddSsh) && typeof transport.addSshWorkspace === "function";
+  }
+
   function canPickWorkspaceDirectory(dash = state.dashboard) {
     return Boolean(dash?.capabilities?.workspacePick) && typeof transport.pickWorkspaceDirectory === "function";
   }
@@ -7519,6 +7523,8 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     state.removingProjectConfirmId = null;
     state.driveRootsConfirm = false;
     state.workspaceAddForm = {
+      kind: "local",
+      ssh: { host: "", user: "", port: "", remoteRoot: "" },
       path: "",
       name: "",
       makeDefault: (dash?.projects?.length ?? 0) === 0,
@@ -7561,16 +7567,29 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   async function submitWorkspaceAdd() {
     const form = state.workspaceAddForm;
     if (!form || form.submitting || form.picking) return;
-    if (typeof transport.addWorkspace !== "function") {
+    const isSsh = form.kind === "ssh";
+    if (isSsh ? !canAddSshWorkspace() : typeof transport.addWorkspace !== "function") {
       form.error = tr("overlay.wsAddUnsupported");
       renderTop();
       return;
     }
-    const rawPath = String(form.path ?? "").trim();
+    const rawPath = (isSsh ? form.ssh.remoteRoot : form.path).trim();
     const rawName = String(form.name ?? "").trim();
     const makeDefault = Boolean(form.makeDefault);
-    if (!rawPath) {
+    const host = form.ssh.host.trim();
+    const user = form.ssh.user.trim();
+    const portText = form.ssh.port.trim();
+    const port = portText ? Number(portText) : null;
+    if (isSsh && (!host || !rawPath.startsWith("/"))) {
+      form.error = tr("overlay.wsSshRequired");
+    } else if (isSsh && portText && (!/^\d+$/.test(portText) || port < 1 || port > 65535)) {
+      form.error = tr("overlay.wsSshPortInvalid");
+    } else if (!rawPath) {
       form.error = tr("overlay.wsPathRequired");
+    } else {
+      form.error = "";
+    }
+    if (form.error) {
       renderTop();
       return;
     }
@@ -7578,7 +7597,9 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     form.error = "";
     renderTop();
     try {
-      const added = await transport.addWorkspace(rawPath, rawName, makeDefault);
+      const added = isSsh
+        ? await transport.addSshWorkspace({ host, remoteRoot: rawPath, user: user || null, port, name: rawName, makeDefault })
+        : await transport.addWorkspace(rawPath, rawName, makeDefault);
       if (destroyed) return;
       const nextId = typeof added?.id === "string" && added.id ? added.id : "";
       if (nextId) state.selectedProjectId = nextId;
@@ -7608,7 +7629,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
           state.workspaceAddForm.drivePrompt = true;
           state.workspaceAddForm.error = "";
         } else {
-          state.workspaceAddForm.error = err?.message || tr("overlay.wsAddFailed");
+          state.workspaceAddForm.error = err?.message || tr(isSsh ? "overlay.wsSshAddFailed" : "overlay.wsAddFailed");
         }
         renderTop();
       }
@@ -9580,6 +9601,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   function renderWorkspaceAddBox() {
     const formState = state.workspaceAddForm;
     const win = isWindowsPlatform();
+    const isSsh = formState.kind === "ssh";
     const form = el("form", {
       class: "gb-ws-box",
       role: "dialog",
@@ -9596,11 +9618,31 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       ]),
       el("p", {
         class: "gb-ws-hint",
-        text: tr("overlay.wsAddDesc"),
+        text: tr(isSsh ? "overlay.wsSshDesc" : "overlay.wsAddDesc"),
       })
     );
 
     const busy = Boolean(formState.submitting || formState.picking);
+    if (canAddSshWorkspace()) {
+      const kind = el("select", {
+        class: "gb-ws-input", "data-field": "workspace-kind", disabled: busy,
+      }, [
+        el("option", { value: "local", text: tr("overlay.wsKindLocal") }),
+        el("option", { value: "ssh", text: tr("overlay.wsKindSsh") }),
+      ]);
+      kind.value = formState.kind;
+      kind.addEventListener("change", () => {
+        if (formState.submitting || formState.picking) return;
+        formState.kind = kind.value === "ssh" ? "ssh" : "local";
+        formState.error = "";
+        formState.drivePrompt = false;
+        renderTop();
+        topRoot.querySelector('[data-field="workspace-kind"]')?.focus?.();
+      });
+      form.append(el("label", { class: "gb-ws-field" }, [
+        el("span", { class: "gb-ws-label", text: tr("overlay.wsKindLabel") }), kind,
+      ]));
+    }
 
     const pathInput = document.createElement("input");
     pathInput.type = "text";
@@ -9652,8 +9694,9 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       type: "submit",
       class: "gb-btn-primary",
       "data-action": "submit-workspace-add",
-      disabled: busy || !String(formState.path || "").trim(),
-      text: formState.submitting ? tr("overlay.wsAdding") : tr("overlay.wsAddTitle"),
+      disabled: busy || (isSsh ? !formState.ssh.host.trim() || !formState.ssh.remoteRoot.trim() : !formState.path.trim()),
+      text: tr(isSsh ? (formState.submitting ? "overlay.wsSshTesting" : "overlay.wsSshTestAndAdd")
+        : (formState.submitting ? "overlay.wsAdding" : "overlay.wsAddTitle")),
     });
 
     const handleFieldKeyDown = (ev) => {
@@ -9697,7 +9740,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     });
 
     let pathControl = pathInput;
-    if (canPickWorkspaceDirectory(state.dashboard)) {
+    if (!isSsh && canPickWorkspaceDirectory(state.dashboard)) {
       const browseBtn = el(
         "button",
         {
@@ -9713,11 +9756,35 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       pathControl = el("div", { class: "gb-ws-path-row" }, [pathInput, browseBtn]);
     }
 
-    form.append(
-      el("div", { class: "gb-ws-field" }, [
+    if (isSsh) {
+      for (const [key, field, label, placeholder] of [
+        ["host", "ssh-host", "overlay.wsSshHost", "build-server"],
+        ["user", "ssh-user", "overlay.wsSshUser", ""],
+        ["port", "ssh-port", "overlay.wsSshPort", "22"],
+        ["remoteRoot", "ssh-remote-root", "overlay.wsSshRoot", "/home/user/project"],
+      ]) {
+        const input = el("input", {
+          type: "text", class: "gb-ws-input", "data-field": field, disabled: busy,
+          autocomplete: "off", spellcheck: "false", placeholder,
+          ...(key === "port" ? { inputmode: "numeric" } : {}),
+        });
+        input.value = formState.ssh[key];
+        input.addEventListener("keydown", handleFieldKeyDown);
+        input.addEventListener("input", () => {
+          formState.ssh[key] = input.value;
+          submitBtn.disabled = busy || !formState.ssh.host.trim() || !formState.ssh.remoteRoot.trim();
+        });
+        form.append(el("label", { class: "gb-ws-field" }, [
+          el("span", { class: "gb-ws-label", text: tr(label) }), input,
+        ]));
+      }
+    } else {
+      form.append(el("div", { class: "gb-ws-field" }, [
         el("span", { class: "gb-ws-label", text: tr("overlay.wsPathLabel") }),
         pathControl,
-      ]),
+      ]));
+    }
+    form.append(
       el("label", { class: "gb-ws-field" }, [
         el("span", { class: "gb-ws-label", text: tr("overlay.wsNameLabel") }),
         nameInput,

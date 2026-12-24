@@ -13,6 +13,7 @@ from .i18n import t
 from .project_edit import Edit, PatchFile, batch_paths, batch_write_data, make_edit, plan_patches, read_text, unified
 from .project_registry import git
 from .settings import drive_roots_allowed, is_drive_root
+from .ssh_transport import is_ssh_spec, is_ssh_uri, normalize_remote_path, parse_ssh_uri, ssh_uri
 
 current_session = contextvars.ContextVar("bridge_current_session", default=None)
 
@@ -160,9 +161,31 @@ def batch_edit_diff(action, args, paths, signature, *, lang=None, allow_hints=Fa
     return diff if len(diff) <= 4800 else diff[:4800 - len(marker)] + marker
 
 
-def preview(action, args, scope, *, lang=None, allow_hints=False):
+def preview(action, args, scope, *, lang=None, allow_hints=False, projects=None):
     if scope.window_identity is not None:
         return list(scope.window_identity), None
+    if projects is not None and callable(getattr(projects, "is_ssh", None)) and projects.is_ssh(scope.project):
+        _, spec = projects.ssh_spec(scope.project)
+        rroot = spec["ssh"]["remote_root"]
+        remote_paths = [normalize_remote_path(rroot, p, allow_git=(action in ("git_read", "git_exec"))) for p in scope.targets]
+        if action in {"apply_patch", "write_file", "patch_project_files", "write_project_files"}:
+            res = projects.ssh.call(
+                spec,
+                "preview",
+                {"action": action, "args": args, "paths": remote_paths},
+                timeout=20.0,
+                retry_on_disconnect=True,
+            )
+            sig = [[ssh_uri(spec, item[0]), item[1]] for item in res.get("signature", [])]
+            return sig, res.get("diff")
+        sig = []
+        for target_uri, rpath in zip(scope.targets, remote_paths):
+            if action in {"run_command", "file_access_scope", "list_directory", "search_files"}:
+                sig.append([target_uri, None])
+            else:
+                st = projects.ssh.call(spec, "stat", {"path": rpath}, timeout=15.0, retry_on_disconnect=True)
+                sig.append([target_uri, st.get("stamp")])
+        return sig, None
     paths = [Path(p) for p in scope.targets]
     signature = [[str(p), file_stamp(p)] for p in paths]
     if action in BATCH_EDIT_TOOLS:
@@ -209,9 +232,9 @@ def preview(action, args, scope, *, lang=None, allow_hints=False):
     return signature, diff
 
 
-def scoped_git(a, checkout, projects, *, directory=None):
+def scoped_git(a, checkout, projects, *, directory=None, ssh_spec=None):
     args = a["args"]
-    paths = [checkout]
+    paths = [ssh_uri(ssh_spec, checkout) if ssh_spec is not None else checkout]
     flags, names = args, []
     if "--" in args:
         split = args.index("--")
@@ -219,7 +242,11 @@ def scoped_git(a, checkout, projects, *, directory=None):
         for name in names:
             if not name or name[0] == ":" or any(c in name for c in "*?[") or ".." in Path(name).parts:
                 raise ValueError(t("approval.scope.explicit_git_paths", directory=directory))
-            paths.append(projects.path(checkout, name))
+            if ssh_spec is not None:
+                norm = normalize_remote_path(ssh_spec["ssh"]["remote_root"], f"{checkout}/{name}")
+                paths.append(ssh_uri(ssh_spec, norm))
+            else:
+                paths.append(projects.path(checkout, name))
 
     def ref(value):
         return (
@@ -268,7 +295,12 @@ def scoped_git(a, checkout, projects, *, directory=None):
     sub = a["subcommand"]
     if sub in ("push", "fetch", "pull") and args == flags:
         # A remote name is owner configuration. Never interpret a caller-supplied URL or path as a remote.
-        remotes = os.fsdecode(git(checkout, "remote")).splitlines()
+        if ssh_spec is not None:
+            remotes = projects.ssh.call(
+                ssh_spec, "git_remotes", {"checkout": checkout}, timeout=15.0, retry_on_disconnect=True
+            ).get("remotes", [])
+        else:
+            remotes = os.fsdecode(git(checkout, "remote")).splitlines()
         delete = sub == "push" and "--delete" in args
         upstream = sub == "push" and any(x in ("-u", "--set-upstream") for x in args)
         if delete and upstream:
@@ -292,7 +324,11 @@ def scoped_git(a, checkout, projects, *, directory=None):
             for name in flags:
                 if not name or name[0] == ":" or any(c in name for c in "*?[") or ".." in Path(name).parts:
                     raise ValueError(t("approval.scope.explicit_git_paths", directory=directory))
-                paths.append(projects.path(checkout, name))
+                if ssh_spec is not None:
+                    norm = normalize_remote_path(ssh_spec["ssh"]["remote_root"], f"{checkout}/{name}")
+                    paths.append(ssh_uri(ssh_spec, norm))
+                else:
+                    paths.append(projects.path(checkout, name))
             return ("write",), paths
         raise PermissionError(t("approval.scope.git_path_args", directory=directory))
     if sub == "init" and not args:
@@ -333,7 +369,7 @@ class Resolver:
     def project_roots(self, checkouts):
         result = {}
         for project, spec in self.projects.config["projects"].items():
-            if self.drive_root_disabled(spec):
+            if is_ssh_spec(spec) or self.drive_root_disabled(spec):
                 continue
             root = self.projects.guard(spec["root"])
             roots = {root}
@@ -365,7 +401,7 @@ class Resolver:
                 return winners[0]
             raise PermissionError(t("approval.scope.must_be_registered", directory=self.store.directory))
         for spec in self.projects.config["projects"].values():
-            if self.drive_root_disabled(spec) and path.is_relative_to(Path(spec["root"])):
+            if not is_ssh_spec(spec) and self.drive_root_disabled(spec) and path.is_relative_to(Path(spec["root"])):
                 raise PermissionError(t("approval.scope.drive_root_disabled", directory=self.store.directory))
         if contains_checkout:
             raise PermissionError(t("approval.scope.contains_checkout", directory=self.store.directory))
@@ -456,9 +492,115 @@ class Resolver:
             if not resolved_common.is_dir() or common_owner != project:
                 raise PermissionError(t("approval.scope.must_be_registered", directory=self.store.directory))
 
+    def _resolve_ssh(self, cid, action, a):
+        if not callable(getattr(self.projects, "ssh_spec", None)):
+            return None
+        if action in PROJECT_TOOLS:
+            if a.get("project") and a["project"] not in self.projects.config["projects"]:
+                raise PermissionError(t("approval.scope.unknown_project", directory=self.store.directory))
+            match = self.projects.ssh_spec(a.get("project"))
+            if match is None:
+                return None
+            if a.get("worktree") is not None:
+                raise ValueError("Linked worktree override is not supported for SSH workspaces.")
+            project, spec = match
+            rroot = spec["ssh"]["remote_root"]
+            rights = ("read",)
+            detail = ""
+            impact_args = {}
+            if action in BATCH_EDIT_TOOLS:
+                targets = [ssh_uri(spec, normalize_remote_path(rroot, item["path"])) for item in a["files"]]
+            elif action == "read_project_files":
+                targets = [ssh_uri(spec, normalize_remote_path(rroot, item["path"])) for item in a["files"]]
+            else:
+                rel = a.get("path", a.get("under", "."))
+                targets = [ssh_uri(spec, normalize_remote_path(rroot, rel))]
+            if action == "run_task":
+                if a["task"] not in spec.get("tasks", {}):
+                    raise PermissionError(t("approval.scope.unknown_task", directory=self.store.directory))
+                rights = ("task:" + a["task"],)
+                detail = " ".join(spec["tasks"][a["task"]]["argv"])
+                impact_args = {"command": detail}
+            elif action in ("apply_patch", "patch_project_files"):
+                rights = ("read",) if a["dry_run"] else ("read", "write")
+                if action == "patch_project_files":
+                    impact_args = {"count": len(targets)}
+            elif action == "write_project_files":
+                rights = ("write",)
+                impact_args = {"count": len(targets)}
+            elif action == "delete_file":
+                rights = ("read",) if a["mode"] == "preview" else ("delete",)
+                detail = a["mode"]
+            if action in _LEGACY_IMPACT_DETAILS:
+                detail = _LEGACY_IMPACT_DETAILS[action].format(**impact_args)
+            display_action = f"delete_file.{detail}" if action == "delete_file" else action
+            return Scope(
+                project,
+                rights,
+                targets,
+                (action + " " + detail).strip()[:1800],
+                checkout=ssh_uri(spec),
+                impact_key=f"approval.impact.{display_action}",
+                impact_args=impact_args,
+            )
+
+        if action in FILES or action == "move_file":
+            values = (
+                a["paths"]
+                if action == "create_download_urls"
+                else ([a["source"], a["destination"]] if action == "move_file" else [a["path"]])
+            )
+            resolved = [self.projects.resolve_ssh_target(v) for v in values]
+            if not any(resolved):
+                return None
+            if not all(resolved):
+                raise PermissionError(t("approval.scope.same_project", directory=self.store.directory))
+            owners = {item[0] for item in resolved}
+            if len(owners) != 1:
+                raise PermissionError(t("approval.scope.same_project", directory=self.store.directory))
+            project, spec = resolved[0][0], resolved[0][1]
+            targets = [item[3] for item in resolved]
+            rights = ("write", "delete") if action == "move_file" else (FILES[action],)
+            impact_args = {}
+            if action == "create_upload_url":
+                impact_args = {"overwrite": a.get("overwrite", False)}
+            elif action == "write_file":
+                impact_args = {"count": len(a["content"]), "encoding": a["encoding"], "overwrite": a["overwrite"]}
+            detail = _LEGACY_IMPACT_DETAILS[action].format(**impact_args) if action in _LEGACY_IMPACT_DETAILS else ""
+            return Scope(
+                project,
+                rights,
+                targets,
+                (action + " " + detail).strip()[:1800],
+                checkout=ssh_uri(spec),
+                impact_key=f"approval.impact.{action}",
+                impact_args=impact_args,
+            )
+
+        if action in ("git_read", "git_exec"):
+            resolved = self.projects.resolve_ssh_target(a["repo_path"])
+            if resolved is None:
+                return None
+            project, spec, rpath, _ = resolved
+            rights, targets = scoped_git(a, rpath, self.projects, directory=self.store.directory, ssh_spec=spec)
+            detail = json.dumps([a.get("action", a.get("subcommand")), *a["args"]], ensure_ascii=False)
+            return Scope(
+                project,
+                rights,
+                targets,
+                (action + " " + detail).strip()[:1800],
+                checkout=ssh_uri(spec),
+                impact_key=f"approval.impact.{action}",
+                impact_args={"args": detail},
+            )
+        return None
+
     def resolve(self, cid, action, a):
         if action in self.plugin_tools:
             return self.plugin_tools[action].resolve(self, cid, action, a)
+        ssh_scope = self._resolve_ssh(cid, action, a)
+        if ssh_scope is not None:
+            return ssh_scope
         # This cache belongs to one resolution. The execution recheck calls resolve again.
         checkouts = cache(self.projects.checkouts)
         project_roots = None

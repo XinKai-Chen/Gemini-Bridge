@@ -265,6 +265,30 @@ def _compile_search_pattern(query: str, *, regex: bool, case_sensitive: bool) ->
 
 def search(projects, project, worktree, mode, query, under, glob, case_sensitive, include_ignored, offset, limit,
            regex=False, group_by_file=False):
+    ssh_match = projects.ssh_spec(project)
+    if ssh_match is not None:
+        if worktree is not None:
+            raise ValueError("Linked worktree override is not supported for SSH workspaces.")
+        _compile_search_pattern(query, regex=regex, case_sensitive=case_sensitive)
+        _, spec = ssh_match
+        return projects.ssh.call(
+            spec,
+            "search_files",
+            {
+                "mode": mode,
+                "query": query,
+                "under": under,
+                "glob": glob,
+                "case_sensitive": case_sensitive,
+                "include_ignored": include_ignored,
+                "offset": offset,
+                "limit": limit,
+                "regex": regex,
+                "group_by_file": group_by_file,
+            },
+            timeout=25.0,
+            retry_on_disconnect=True,
+        )
     _, _, checkout = projects.select(project, worktree)
     folder = checked_path(projects, checkout, under)
     needle = query if case_sensitive else query.casefold()

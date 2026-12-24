@@ -3,6 +3,7 @@
 
 import {
   ackMedia,
+  addSshWorkspace,
   addWorkspace,
   cancelNote,
   chatTicket,
@@ -400,6 +401,8 @@ async function handleOperation(message, sender) {
       return pickWorkspaceDirectory(message.initialPath ?? "");
     case "projects.add":
       return addWorkspace(message.path, message.name, message.makeDefault);
+    case "projects.addSsh":
+      return addSshWorkspace(message);
     case "projects.remove":
       return removeWorkspace(message.projectId);
     case "policy.save":

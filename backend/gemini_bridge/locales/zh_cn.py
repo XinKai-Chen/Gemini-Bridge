@@ -289,6 +289,8 @@ MESSAGES = {
     "workspace.picker_title": "选择工作区文件夹",
     "workspace.picker_unavailable": "当前桌面环境暂不支持打开系统文件夹选择器。",
     "workspace.save_failed": "保存工作区失败，请检查本机助手。",
+    "workspace.ssh_connection_failed": "SSH 工作区验证失败：{detail}",
+    "workspace.ssh_directory_missing": "SSH 连接成功，但远端目录不存在或不可访问。",
     "workspace.shutting_down": "本机助手正在关闭。",
     "workspace.drive_root_disabled": "盘符根工作区已停用。请先在扩展设置中放行整盘访问。",
     "workspace.unsuitable_directory": "目录不存在、不可访问或属于受保护的位置。",

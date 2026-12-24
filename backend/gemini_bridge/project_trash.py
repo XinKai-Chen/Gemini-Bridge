@@ -62,6 +62,17 @@ class ProjectTrash:
         self.lock = threading.Lock()
 
     def run(self, value, mode, token, project, worktree):
+        ssh_match = self.projects.ssh_spec(project)
+        if ssh_match is not None:
+            if worktree is not None:
+                raise ValueError("Linked worktree override is not supported for SSH workspaces.")
+            _, spec = ssh_match
+            return self.projects.ssh.call(
+                spec,
+                "delete_file",
+                {"path": value, "mode": mode, "confirmation_token": token},
+                timeout=25.0,
+            )
         _, _, checkout = self.projects.select(project, worktree)
         path = checked_path(self.projects, checkout, value)
         if not stat.S_ISREG(path.lstat().st_mode):

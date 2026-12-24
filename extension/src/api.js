@@ -167,6 +167,8 @@ export const pickWorkspaceDirectory = (initialPath = "") =>
 
 export const addWorkspace = (path, name = "", makeDefault = false) =>
   request("projects.add", { path, name, makeDefault });
+export const addSshWorkspace = ({ host, remoteRoot, user, port, name, makeDefault }) =>
+  request("projects.addSsh", { host, remoteRoot, user, port, name, makeDefault });
 
 export const setDriveRoots = (allowed) =>
   request("access.setDriveRoots", { allowed: Boolean(allowed) });

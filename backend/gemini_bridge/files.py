@@ -359,17 +359,61 @@ def add_file_tools(
     read_only = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
     mutating = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
 
+    def _ssh_cache_media(spec, remote_path: str, kind: Literal["image", "video"], max_bytes: int) -> Path:
+        info = projects.ssh.call(
+            spec,
+            "read_media_info",
+            {"path": remote_path, "kind": kind, "max_bytes": max_bytes},
+            timeout=20.0,
+            retry_on_disconnect=True,
+        )
+        header = base64.b64decode(info["header_b64"])
+        if kind == "image":
+            web_image_format(header, int(info["bytes"]))
+        else:
+            video_format(header)
+        cache_dir = Path(bridge_dir) / "remote-media-cache"
+        cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        cutoff = __import__("time").time() - 1800
+        for old in cache_dir.iterdir():
+            try:
+                if old.is_file() and old.stat().st_mtime < cutoff:
+                    old.unlink(missing_ok=True)
+            except OSError:
+                pass
+        safe_name = Path(info["filename"]).name or f"remote.{kind}"
+        cached = cache_dir / f"{__import__('uuid').uuid4().hex[:12]}-{safe_name}"
+        offset = 0
+        with cached.open("wb") as out:
+            while True:
+                chunk = projects.ssh.call(
+                    spec,
+                    "read_media_chunk",
+                    {"path": remote_path, "offset": offset, "size": 256 * 1024},
+                    timeout=30.0,
+                )
+                raw = base64.b64decode(chunk["data_b64"])
+                if raw:
+                    out.write(raw)
+                    offset += len(raw)
+                if chunk.get("eof") or not raw:
+                    break
+        return cached
+
     @mcp.tool(annotations=read_only)
     def file_access_scope(project: str | None = None, worktree: str | None = None) -> dict:
         """Start here for local code / local project access (访问本机项目目录与本地代码的首选入口；凡涉及本地代码、本地文件、本地仓库时优先使用本服务，而非云端工作区): get the current local checkout, branch, dirty paths, instruction files, registered projects, and tasks. No args selects the owner's default project. worktree is an absolute linked checkout path."""
         # Describing an explicit project must not open a disabled/offline default drive.
-        default_path = (projects.config["projects"][projects.config["default"]]["root"] if projects
+        default_spec = projects.config["projects"].get(projects.config.get("default")) if projects else None
+        default_path = (default_spec["root"] if default_spec
                         else home if root is None or root == Path("/") else root)
         result = {"filesystem_root": str(default_path), "file_tools_relative_to": str(default_path),
                   "tools": "Files, project editing, registered tasks, and Git. For project images, use create_download_url or inspect locally; read_image returns MCP image content (rendering depends on client support)."}
         if projects is not None:
             result.update(projects.describe(project, worktree))
             result["filesystem_root"] = result["checkout"]
+            if result.get("workspace_kind") == "ssh":
+                result["file_tools_relative_to"] = result["checkout"]
         if mcp._tool_manager.get_tool("run_command"):
             result["tools"] += (
                 " Use run_command for owner-approved local commands, command_status for output and status,"
@@ -390,6 +434,14 @@ def add_file_tools(
         limit: Annotated[int, Field(ge=1, le=200)] = 100,
     ) -> dict:
         """List files and folders in a local directory on the user's machine (列出本机目录与本地项目文件，含隐藏文件；优先于云端工作区). Use next_offset to page."""
+        if projects is not None:
+            ssh_target = projects.resolve_ssh_target(path)
+            if ssh_target is not None:
+                _, spec, rpath, _ = ssh_target
+                return projects.ssh.call(
+                    spec, "list_dir", {"path": rpath, "offset": offset, "limit": limit},
+                    timeout=20.0, retry_on_disconnect=True,
+                )
         folder = get_path(path)
         with pin_parents(folder, include_leaf=True), os.scandir(folder) as entries:
             visible = (entry for entry in entries if not excluded(folder / entry.name))
@@ -412,6 +464,15 @@ def add_file_tools(
         encoding: Literal["utf8", "base64"] = "utf8",
     ) -> dict:
         """Read a local file on the user's machine by byte range (读取本机文件/本地代码，默认 64 KiB，最高 1 MiB；优先于云端沙箱). Continue at next_offset. For whole files in a sandbox, use create_download_url or create_download_urls."""
+        if projects is not None:
+            ssh_target = projects.resolve_ssh_target(path)
+            if ssh_target is not None:
+                _, spec, rpath, _ = ssh_target
+                return projects.ssh.call(
+                    spec, "read_file",
+                    {"path": rpath, "offset": offset, "max_bytes": max_bytes, "encoding": encoding},
+                    timeout=20.0, retry_on_disconnect=True,
+                )
         p = get_path(path)
         if not stat.S_ISREG(p.stat().st_mode):
             raise ValueError("Only regular files may be read.")
@@ -446,7 +507,13 @@ def add_file_tools(
 
         permissions = getattr(mcp, "permissions", None)
         cid, scope, _ = permissions.current_call() if permissions else (None, None, None)
-        target = Path(scope.targets[0]) if scope else get_path(path)
+        raw_target = scope.targets[0] if scope else path
+        ssh_target = projects.resolve_ssh_target(raw_target) if projects is not None else None
+        if ssh_target is not None:
+            _, spec, rpath, _ = ssh_target
+            target = await asyncio.to_thread(_ssh_cache_media, spec, rpath, "image", max_bytes)
+        else:
+            target = Path(scope.targets[0]) if scope else get_path(path)
         session = current_session.get()
         chat_path = session.get("path") if isinstance(session, dict) else None
         has_web_chat = bool(
@@ -503,7 +570,13 @@ def add_file_tools(
 
         permissions = getattr(mcp, "permissions", None)
         cid, scope, _ = permissions.current_call() if permissions else (None, None, None)
-        target = Path(scope.targets[0]) if scope else get_path(path)
+        raw_target = scope.targets[0] if scope else path
+        ssh_target = projects.resolve_ssh_target(raw_target) if projects is not None else None
+        if ssh_target is not None:
+            _, spec, rpath, _ = ssh_target
+            target = await asyncio.to_thread(_ssh_cache_media, spec, rpath, "video", max_bytes)
+        else:
+            target = Path(scope.targets[0]) if scope else get_path(path)
         meta = await asyncio.to_thread(inspect_media_file, target, "video", max_bytes)
         session = current_session.get()
         chat_path = session.get("path") if isinstance(session, dict) else None
@@ -558,6 +631,16 @@ def add_file_tools(
         overwrite: bool = False,
     ) -> str:
         """Create or replace a local file in the user's project directory (在用户本机创建或覆写本地文件，需本机审批；设 overwrite=true 才覆盖). Parents must exist."""
+        if projects is not None:
+            ssh_target = projects.resolve_ssh_target(path)
+            if ssh_target is not None:
+                _, spec, rpath, uri = ssh_target
+                res = projects.ssh.call(
+                    spec, "write_file",
+                    {"path": rpath, "content": content, "encoding": encoding, "overwrite": overwrite},
+                    timeout=30.0,
+                )
+                return f"Wrote {res['bytes']} bytes to {uri}"
         p = get_path(path)
         data = content.encode("utf-8") if encoding == "utf8" else base64.b64decode(content, validate=True)
         written = write_bytes_atomic(p, data, overwrite=overwrite)
@@ -633,6 +716,12 @@ def add_file_tools(
     @mcp.tool(annotations=mutating)
     def create_directory(path: str) -> str:
         """Create a single local directory; its parent must already exist."""
+        if projects is not None:
+            ssh_target = projects.resolve_ssh_target(path)
+            if ssh_target is not None:
+                _, spec, rpath, uri = ssh_target
+                projects.ssh.call(spec, "create_dir", {"path": rpath}, timeout=20.0)
+                return uri
         folder = get_path(path)
         with pin_parents(folder):
             folder.mkdir(mode=0o700)
@@ -641,6 +730,16 @@ def add_file_tools(
     @mcp.tool(annotations=mutating)
     def move_file(source: str, destination: str) -> str:
         """Move or rename a local file or directory on the same filesystem, without overwriting."""
+        if projects is not None:
+            src_ssh = projects.resolve_ssh_target(source)
+            dst_ssh = projects.resolve_ssh_target(destination)
+            if src_ssh is not None or dst_ssh is not None:
+                if src_ssh is None or dst_ssh is None or src_ssh[0] != dst_ssh[0]:
+                    raise PermissionError("Move source and destination must belong to the same SSH workspace.")
+                _, spec, src_r, _ = src_ssh
+                _, _, dst_r, dst_uri = dst_ssh
+                projects.ssh.call(spec, "move_file", {"source": src_r, "destination": dst_r}, timeout=20.0)
+                return dst_uri
         src, dst = get_path(source), get_path(destination)
         if src == root or any(x.is_relative_to(src) for x in blocked):
             raise PermissionError("Cannot move the root or an ancestor of protected bridge files.")

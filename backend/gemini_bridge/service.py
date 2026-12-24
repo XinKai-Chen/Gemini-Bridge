@@ -63,6 +63,8 @@ def server_instructions(platform: str | None = None) -> str:
         "prefer `apply_patch` for targeted edits or `write_file` to create/replace files; "
         "for multiple files, prefer `patch_project_files` or `write_project_files` to reduce tool calls (多文件改动优先批量处理); "
         "use `git_read` / `git_exec` for local Git repositories; and use `run_command` / `run_task` for local commands. "
+        "When `file_access_scope` reports `workspace_kind=\"ssh\"`, all file, edit, search, Git, and command tools "
+        "execute directly on the remote SSH Linux host — use POSIX paths and Linux shell commands. "
         "If a call returns `status=\"pending\"`, ask the user to confirm in the local Gemini Bridge approval card. "
         "After the user confirms, check `approval_status` with the returned request ID. "
         "For any multi-step task (2+ steps), proactively call `report_progress` (zero approval, in parallel with work tools) "
@@ -303,6 +305,7 @@ def build_app(
                     except Exception:
                         logging.getLogger(__name__).exception("Plugin shutdown failed")
                 await asyncio.to_thread(tasks.shutdown)
+                await asyncio.to_thread(projects.ssh.close_all)
 
     app.router.lifespan_context = lifespan
     return app

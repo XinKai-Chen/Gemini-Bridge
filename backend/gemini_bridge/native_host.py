@@ -15,7 +15,7 @@ from .settings import (
     stored_drive_roots_allowed, state_lock, write_json,
 )
 
-from .workspace_admin import WorkspaceError, native_add, native_remove, native_workspace_request
+from .workspace_admin import WorkspaceError, native_add, native_add_ssh, native_remove, native_workspace_request
 from .path_reveal import RevealError, desktop_available, pick_directory, picker_available, show_target
 
 MAX_REQUEST = 8192
@@ -67,6 +67,7 @@ def dashboard(directory, store, instance, service, chat_path=None):
         )
         drive_status = _drive_roots_status(directory, data.get("workspaceEndpoint") if store else None)
         capabilities = dict(data.get("capabilities", {}), workspaceAdd=bool(data.get("workspaceEndpoint")),
+                            workspaceAddSsh=bool((data.get("workspaceEndpoint") or {}).get("sshAddSupported")),
                             workspacePick=bool(data.get("workspaceEndpoint")) and picker_available(),
                             workspaceRemove=bool(data.get("workspaceEndpoint")),
                             pathReveal=bool(data.get("revealSupported")) and desktop_available(),
@@ -136,6 +137,7 @@ def dispatch(request, directory=None):
             "connections.name": {"cid", "name"},
             "projects.pick": set(),
             "projects.add": {"path"},
+            "projects.addSsh": {"host", "remoteRoot"},
             "projects.remove": {"projectId"},
             "path.reveal": {"path"},
             "fileCards.resolve": {"fileRef", "chatPath"},
@@ -171,6 +173,8 @@ def dispatch(request, directory=None):
             fields[op].add("initialPath")
         if op == "projects.add":
             fields[op] |= set(request) & {"name", "makeDefault"}
+        if op == "projects.addSsh":
+            fields[op] |= set(request) & {"user", "port", "name", "makeDefault"}
         if op == "notes.enqueue":
             fields[op] |= set(request) & {"mode", "cid", "from", "scope", "sessionPath"}
         if op == "session.ticket":
@@ -281,6 +285,8 @@ def dispatch(request, directory=None):
             data = pick_directory(request.get("initialPath"), directory=directory)
         elif op == "projects.add":
             data = native_add(store.catalog(instance), request, directory=directory)
+        elif op == "projects.addSsh":
+            data = native_add_ssh(store.catalog(instance), request, directory=directory)
         elif op == "projects.remove":
             data = native_remove(store.catalog(instance), request, directory=directory)
         elif op == "policy.save":

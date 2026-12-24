@@ -63,7 +63,8 @@ def registered_tasks(path):
 
 
 def edit_projects(directory, args):
-    from .files import build_path_guard
+    from .files import allow_new_unc, build_path_guard
+    from .ssh_transport import is_ssh_spec, ssh_uri, ssh_workspace_name, validate_ssh_config
     from .workspace_admin import registered_workspace, revoke_workspace_access, workspace_name, workspace_root
 
     registry = config(directory)
@@ -73,18 +74,52 @@ def edit_projects(directory, args):
         if os.name == "nt":
             from .platform_files import validate_windows_path
             validate_windows_path(args.path)
-        root = workspace_root(str(args.path.expanduser().absolute()), guard, protected, directory=directory)
+        token = allow_new_unc.set(True)
+        try:
+            root = workspace_root(str(args.path.expanduser().absolute()), guard, protected, directory=directory)
+            existing = registered_workspace(root, projects, guard, directory=directory, replacing=args.name)
+        finally:
+            allow_new_unc.reset(token)
         name = args.name or workspace_name(root) or "project"
         if not NAME.fullmatch(name):
             raise ValueError(t("workspace.id_format", directory=directory))
         if name in projects and not args.replace:
             raise ValueError(t("desktop.workspace_already_registered", directory=directory, name=name))
         reset_access = name not in projects
-        existing = registered_workspace(root, projects, guard, directory=directory, replacing=name)
-        if existing:
+        if existing and existing != name:
             raise ValueError(t("desktop.workspace_already_registered", directory=directory, name=existing))
         projects[name] = {
             "root": str(root), "instructions": [], "tasks": registered_tasks(args.tasks_file),
+        }
+        if args.default or registry["default"] is None:
+            registry["default"] = name
+    elif args.command == "add-ssh":
+        cfg = validate_ssh_config(
+            args.host,
+            args.remote_path,
+            user=getattr(args, "user", None),
+            port=getattr(args, "port", None),
+            python_bin=getattr(args, "python", None) or "python3",
+        )
+        uri = ssh_uri(cfg)
+        name = args.name or ssh_workspace_name(cfg["host"], cfg["remote_root"])
+        if not NAME.fullmatch(name):
+            raise ValueError(t("workspace.id_format", directory=directory))
+        if name in projects and not args.replace:
+            raise ValueError(t("desktop.workspace_already_registered", directory=directory, name=name))
+        existing = next(
+            (proj for proj, spec in projects.items() if proj != name and is_ssh_spec(spec) and spec.get("root") == uri),
+            None,
+        )
+        if existing:
+            raise ValueError(t("desktop.workspace_already_registered", directory=directory, name=existing))
+        reset_access = name not in projects
+        projects[name] = {
+            "kind": "ssh",
+            "root": uri,
+            "ssh": cfg,
+            "instructions": [],
+            "tasks": {},
         }
         if args.default or registry["default"] is None:
             registry["default"] = name
@@ -875,6 +910,22 @@ def main(argv=None):
     add.add_argument("--default", action="store_true")
     add.add_argument("--replace", action="store_true")
     add.add_argument("--tasks-file", type=Path)
+    add_ssh = commands.add_parser("add-ssh", help="Register a remote SSH project directory (uses local ~/.ssh/config)")
+    add_ssh.add_argument("host", help="SSH host, user@host, or ~/.ssh/config alias")
+    add_ssh.add_argument("remote_path", help="Absolute POSIX directory path on the remote server")
+    add_ssh.add_argument("--name", help="Project ID (defaults to remote directory name)")
+    add_ssh.add_argument("--user", help="Optional SSH username override")
+    add_ssh.add_argument("--port", type=int, help="Optional SSH port override")
+    add_ssh.add_argument("--python", default="python3", help="Remote Python 3 executable (default: python3)")
+    add_ssh.add_argument("--default", action="store_true", help="Set as the default workspace")
+    add_ssh.add_argument("--replace", action="store_true", help="Replace an existing project with the same name")
+    add_ssh.add_argument("--no-probe", action="store_true", help="Skip live SSH connectivity check when registering")
+    test_ssh = commands.add_parser("test-ssh", help="Test SSH connectivity and remote worker environment")
+    test_ssh.add_argument("target", help="Registered SSH project ID or SSH host/alias")
+    test_ssh.add_argument("--remote-path", help="Optional remote directory path to verify")
+    test_ssh.add_argument("--user", help="Optional SSH username override")
+    test_ssh.add_argument("--port", type=int, help="Optional SSH port override")
+    test_ssh.add_argument("--python", default="python3", help="Remote Python 3 executable (default: python3)")
     commands.add_parser("remove", help="Unregister a project").add_argument("name")
     commands.add_parser("projects", help="List registered projects")
     commands.add_parser("approve", help="Approve the OAuth link code shown in your browser").add_argument("code")
@@ -944,6 +995,81 @@ def main(argv=None):
             print(json.dumps(receipt, ensure_ascii=False))
         elif args.command == "projects":
             print(json.dumps(config(directory), indent=2, ensure_ascii=False))
+        elif args.command == "test-ssh":
+            from .ssh_transport import SshManager, is_ssh_spec, validate_ssh_config
+
+            registry = config(directory)
+            spec = registry.get("projects", {}).get(args.target)
+            if is_ssh_spec(spec) and not args.remote_path:
+                cfg = dict(spec["ssh"])
+            else:
+                cfg = validate_ssh_config(
+                    args.target,
+                    args.remote_path or "/",
+                    user=args.user,
+                    port=args.port,
+                    python_bin=args.python,
+                )
+            mgr = SshManager()
+            try:
+                if args.remote_path or is_ssh_spec(spec):
+                    info = mgr.probe(cfg)
+                else:
+                    info = mgr.connection(cfg).call("ping", {}, timeout=20.0, retry_on_disconnect=True)
+            finally:
+                mgr.close_all()
+            print(json.dumps({"host": cfg["host"], **info}, indent=2, ensure_ascii=False))
+        elif args.command == "add-ssh":
+            from .ssh_transport import SshManager, validate_ssh_config
+
+            cfg = validate_ssh_config(
+                args.host,
+                args.remote_path,
+                user=args.user,
+                port=args.port,
+                python_bin=args.python,
+            )
+            if not args.no_probe:
+                mgr = SshManager()
+                try:
+                    mgr.probe(cfg)
+                finally:
+                    mgr.close_all()
+            # Try hot-adding to a running service first so no restart is required.
+            hot_added = None
+            from .control_store import Store
+            from .native_host import health
+            from .workspace_admin import WorkspaceError, native_workspace_request
+
+            instance, _ = health(directory)
+            control_path = directory / "control.sqlite3"
+            if instance and control_path.is_file():
+                try:
+                    catalog = Store(control_path, note_instance=instance).catalog(instance)
+                    reply = native_workspace_request(
+                        catalog,
+                        {
+                            "op": "projects.addSsh",
+                            "host": cfg["host"],
+                            "remoteRoot": cfg["remote_root"],
+                            "user": cfg["user"],
+                            "port": cfg["port"],
+                            "python": cfg["python"],
+                            "name": args.name or "",
+                            "makeDefault": bool(args.default),
+                            "replace": bool(args.replace),
+                        },
+                        directory=directory,
+                    )
+                    hot_added = reply["id"]
+                except WorkspaceError as exc:
+                    if exc.code != "unavailable":
+                        raise ValueError(str(exc)) from exc
+            if hot_added is not None:
+                print(hot_added)
+            else:
+                with state_lock(directory):
+                    print(edit_projects(directory, args))
         elif args.command == "approve":
             approve(directory, args.code)
         elif args.command == "install-host":

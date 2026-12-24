@@ -16,6 +16,15 @@ from .platform_files import (
     unc_anchor,
     validate_windows_path,
 )
+from .ssh_transport import (
+    SshManager,
+    is_ssh_spec,
+    is_ssh_uri,
+    normalize_remote_path,
+    parse_ssh_uri,
+    ssh_authority,
+    ssh_uri,
+)
 
 
 def open_instruction(path):
@@ -91,9 +100,11 @@ def git_checkouts(main, guard):
 
 class Projects:
     """The owner registers trusted checkouts and task commands outside the shared root."""
-    def __init__(self, config, root, bridge):
+    def __init__(self, config, root, bridge, *, ssh_spawn_fn=None):
         self._snapshot = contextvars.ContextVar("project_registry_snapshot", default=None)
         self._config = json.loads(Path(config).read_text(encoding="utf-8"))
+        self.bridge_dir = Path(bridge)
+        self.ssh = SshManager(spawn_fn=ssh_spawn_fn)
         self.guard, self.protected = build_path_guard(
             root, bridge, allowed_unc_anchors=self._allowed_unc_anchors,
         )
@@ -101,6 +112,8 @@ class Projects:
     def _allowed_unc_anchors(self) -> set[str]:
         anchors = set()
         for spec in self.config.get("projects", {}).values():
+            if is_ssh_spec(spec):
+                continue
             root_val = spec.get("root")
             if not isinstance(root_val, str) or not root_val:
                 continue
@@ -113,6 +126,83 @@ class Projects:
                 if mapped is not None:
                     anchors.add(mapped.casefold())
         return anchors
+
+    def is_ssh(self, project=None) -> bool:
+        name = project or self.config.get("default")
+        spec = self.config.get("projects", {}).get(name) if name else None
+        return is_ssh_spec(spec)
+
+    def ssh_spec(self, project=None) -> tuple[str, dict] | None:
+        name = project or self.config.get("default")
+        if not name:
+            return None
+        spec = self.config.get("projects", {}).get(name)
+        if is_ssh_spec(spec):
+            return name, spec
+        return None
+
+    def resolve_ssh_target(self, value: str, *, project=None, allow_git: bool = False) -> tuple[str, dict, str, str] | None:
+        """Resolve an SSH URI or relative/POSIX path against registered SSH projects.
+
+        Returns (project_name, spec, remote_posix_path, canonical_ssh_uri) or None for local paths.
+        """
+        if not isinstance(value, str):
+            return None
+        entries = self.config.get("projects", {})
+        if is_ssh_uri(value):
+            parsed = parse_ssh_uri(value)
+            if parsed is None:
+                raise PermissionError("Invalid SSH workspace URI.")
+            authority, rpath = parsed
+            matches = []
+            for name, spec in entries.items():
+                if not is_ssh_spec(spec):
+                    continue
+                if ssh_authority(spec) != authority:
+                    continue
+                try:
+                    norm = normalize_remote_path(spec["ssh"]["remote_root"], value, allow_git=allow_git)
+                except PermissionError:
+                    continue
+                matches.append((len(spec["ssh"]["remote_root"]), name, spec, norm))
+            if not matches:
+                raise PermissionError("SSH path is outside registered workspaces.")
+            matches.sort(key=lambda item: item[0], reverse=True)
+            _, best_name, best_spec, norm = matches[0]
+            return best_name, best_spec, norm, ssh_uri(best_spec, norm)
+
+        if project is not None:
+            spec = entries.get(project)
+            if not is_ssh_spec(spec):
+                return None
+            norm = normalize_remote_path(spec["ssh"]["remote_root"], value, allow_git=allow_git)
+            return project, spec, norm, ssh_uri(spec, norm)
+
+        default_name = self.config.get("default")
+        default_spec = entries.get(default_name) if default_name else None
+        if is_ssh_spec(default_spec):
+            # If caller passed a Windows drive path (e.g. C:\...) or UNC path, treat as local.
+            if os.name == "nt" and (
+                (len(value) >= 2 and value[1] == ":" and value[0].isalpha())
+                or value.startswith(("\\\\", "//"))
+            ):
+                return None
+            norm = normalize_remote_path(default_spec["ssh"]["remote_root"], value, allow_git=allow_git)
+            return default_name, default_spec, norm, ssh_uri(default_spec, norm)
+        return None
+
+    def ssh_instruction_data(self, spec: dict) -> dict:
+        return self.ssh.call(
+            spec,
+            "instructions",
+            {
+                "configured": spec.get("instructions", []),
+                "auto_instructions": spec.get("auto_instructions", True),
+                "limit": spec.get("instruction_max_bytes", 32 * 1024),
+            },
+            timeout=15.0,
+            retry_on_disconnect=True,
+        )
 
     @contextmanager
     def allow_unc_registration(self):
@@ -214,6 +304,47 @@ class Projects:
         return {"instructions": paths, "inline_instructions": inline}
 
     def describe(self, project=None, worktree=None):
+        ssh_match = self.ssh_spec(project)
+        if ssh_match is not None:
+            if worktree is not None:
+                raise ValueError("Linked worktree override is not supported for SSH workspaces.")
+            name, spec = ssh_match
+            info = self.ssh.call(
+                spec,
+                "describe",
+                {
+                    "configured": spec.get("instructions", []),
+                    "auto_instructions": spec.get("auto_instructions", True),
+                    "limit": spec.get("instruction_max_bytes", 32 * 1024),
+                },
+                timeout=20.0,
+                retry_on_disconnect=True,
+            )
+            checkout_uri = ssh_uri(spec)
+            return {
+                "project": name,
+                "workspace_kind": "ssh",
+                "ssh_host": spec["ssh"]["host"],
+                "remote_root": spec["ssh"]["remote_root"],
+                "remote_os": info.get("remote_os", "linux"),
+                "remote_shell": info.get("remote_shell", "/bin/sh"),
+                "registered_projects": list(self.config["projects"]),
+                "checkout": checkout_uri,
+                "default_checkout": spec["root"],
+                "branch": info.get("branch"),
+                "head": info.get("head"),
+                "changes": info.get("changes", []),
+                "change_count": info.get("change_count", 0),
+                "worktrees": info.get("worktrees", []),
+                "worktree_count": info.get("worktree_count", 0),
+                "instructions": info.get("instructions", []),
+                "inline_instructions": info.get("inline_instructions", []),
+                "tasks": {k: {"timeout_seconds": v["timeout"]} for k, v in spec.get("tasks", {}).items()},
+                "path_rule": (
+                    "This is a remote SSH Linux workspace. Pass relative POSIX paths (or absolute remote paths "
+                    "under remote_root) to file/edit/search/git tools, and use Linux POSIX shell commands in run_command."
+                ),
+            }
         name, spec, path = self.select(project, worktree)
         if (path / ".git").exists() and find_git():
             head = git(path, "rev-parse", "--short", "HEAD").decode().strip() if git_has_head(path) else None

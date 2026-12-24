@@ -139,6 +139,12 @@
       return sendOp("projects.pick", initialPath ? { initialPath } : {});
     },
     addWorkspace: (path, name = "", makeDefault = false) => sendOp("projects.add", { path, name, makeDefault }),
+    addSshWorkspace: (fields) => {
+      if (!navigator.userActivation?.isActive) {
+        throw Object.assign(new Error("SSH workspace registration requires a user action."), { code: "invalid_request" });
+      }
+      return sendOp("projects.addSsh", fields);
+    },
     removeWorkspace: (projectId) => sendOp("projects.remove", { projectId }),
     getDashboard: (options = null) => {
       const chatPath = typeof options === "string" ? options : options?.chatPath;

@@ -330,6 +330,21 @@ def register_window_screenshot(ctx):
                      window_identity=identity, impact_key="screenshot.impact", impact_args={"title": title})
 
     def resolve_image(resolver, cid, action, args):
+        ssh_target = (
+            resolver.projects.resolve_ssh_target(args["path"])
+            if callable(getattr(resolver.projects, "resolve_ssh_target", None))
+            else None
+        )
+        if ssh_target is not None:
+            project, spec, _, target_uri = ssh_target
+            return Scope(
+                project,
+                ("read",),
+                [target_uri],
+                action,
+                checkout=spec["root"],
+                impact_key="approval.impact.read_image",
+            )
         path = Path(args["path"])
         if path.parent != output or not re.fullmatch(r"window-upright-[0-9a-f]{32}[.]png", path.name):
             target = resolver.projects.file_path(args["path"])

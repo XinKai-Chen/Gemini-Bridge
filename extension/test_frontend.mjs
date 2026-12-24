@@ -1596,6 +1596,8 @@ function makeDoc(...cards) {
   const pickCalls = [];
   let nextPickReply = { path: "/workspace/picked-from-dialog", cancelled: false };
   const addCalls = [];
+  const sshAddCalls = [];
+  let sshProbeSucceeds = false;
   const removeCalls = [];
 
   const wsTransport = {
@@ -1609,6 +1611,7 @@ function makeDoc(...cards) {
         capabilities: {
           command: true,
           workspaceAdd: workspaceAddEnabled,
+          workspaceAddSsh: workspaceAddEnabled,
           workspacePick: workspacePickEnabled,
           workspaceRemove: workspaceRemoveEnabled,
         },
@@ -1670,6 +1673,14 @@ function makeDoc(...cards) {
       const item = { id, path: rawPath, tasks: [], isDefault };
       projects.push(item);
       return { ...item };
+    },
+    addSshWorkspace: async (fields) => {
+      sshAddCalls.push(fields);
+      if (!sshProbeSucceeds) throw new Error("SSH 密钥未被服务器接受");
+      const item = { id: fields.name, path: `ssh://${fields.user}@${fields.host}:${fields.port}${fields.remoteRoot}`,
+        tasks: [], isDefault: false };
+      projects.push(item);
+      return item;
     },
     removeWorkspace: async (projectId) => {
       removeCalls.push(projectId);
@@ -1844,6 +1855,33 @@ function makeDoc(...cards) {
   top0._shadow.querySelector('[data-action="pick-workspace-dir"]').click();
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(top0._shadow.querySelector('[data-field="workspace-path"]')?.value, "/workspace/picked-app", "取消选择时应保留已有路径");
+  const type = top0._shadow.querySelector('[data-field="workspace-kind"]');
+  type.value = "ssh";
+  emitEl(type, "change");
+  assert.equal(top0._shadow.querySelector('[data-action="pick-workspace-dir"]'), null);
+  for (const [field, value] of Object.entries({
+    "ssh-host": "build-alias", "ssh-user": "dev", "ssh-port": "2222",
+    "ssh-remote-root": "/home/dev/repo", "workspace-name": "web-ssh",
+  })) {
+    const input = top0._shadow.querySelector(`[data-field="${field}"]`);
+    input.value = value;
+    emitEl(input, "input");
+  }
+  assert.equal(sshAddCalls.length, 0, "编辑 SSH 表单时不主动连接");
+  emitEl(top0._shadow.querySelector(".gb-ws-box"), "submit");
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(sshAddCalls[0], { host: "build-alias", user: "dev", port: 2222,
+    remoteRoot: "/home/dev/repo", name: "web-ssh", makeDefault: false });
+  assert.match(top0._shadow.querySelector(".gb-ws-error").textContent, /SSH 密钥/);
+  assert.equal(top0._shadow.querySelector('[data-field="ssh-host"]').value, "build-alias");
+  assert.equal(projects.some((p) => p.id === "web-ssh"), false);
+  sshProbeSucceeds = true;
+  emitEl(top0._shadow.querySelector(".gb-ws-box"), "submit");
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(sshAddCalls.length, 2);
+  assert.equal(top0._shadow.querySelector(".gb-ws-box"), null);
+  assert.match(top0._shadow.querySelector(".gb-proj-trigger").textContent, /web-ssh/);
+  assert.equal(savePolicyCalls, 0);
   ov0.destroy();
 
   // 7D. 旧宿主不支持 capabilities.workspaceAdd / workspaceRemove 时自动降级（单工作区静态标签，不渲染无效添加/移除按钮）
